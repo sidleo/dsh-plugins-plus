@@ -30,8 +30,12 @@ export interface ComponentDescriptor {
    *   Correct when the built-in registers into a shared registry and duplicate
    *   names are resolved by rank (skill-filesystem): the built-in stays in
    *   charge of its own roots, this bundle contributes extra ones.
+   * - `none`: the component does not live in any preset at all. Its activator
+   *   row (a global Loader row) registers into a global-layer service, so every
+   *   preset sees it without a per-preset row; the engine only cleans up rows
+   *   earlier releases inserted.
    */
-  readonly takeover?: 'replace' | 'augment'
+  readonly takeover?: 'replace' | 'augment' | 'none'
   /** Id the engine writes for the session-plane row it adds to a preset. */
   readonly pipelineRowId: string
   /** Module the session-plane row loads. */
@@ -55,7 +59,7 @@ export const COMPONENTS: readonly ComponentDescriptor[] = [
   {
     id: 'skill-filesystem-plus',
     builtinRowId: 'skill-filesystem',
-    takeover: 'augment',
+    takeover: 'none',
     pipelineRowId: 'dsh-plugins-plus-skill-filesystem',
     pipelineModule: '@sidleo3/dsh-plugins-plus/skill-filesystem/preset',
     legacyPipelineRowIds: ['skill-filesystem-plus-pipeline'],

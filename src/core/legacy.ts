@@ -108,6 +108,8 @@ export function adoptLegacyTakeovers(
 ): Record<string, string[]> {
   const adopted: Record<string, string[]> = {}
   for (const component of components) {
+    // A global-layer component has no preset selection to adopt.
+    if (component.takeover === 'none') continue
     const presetIds = compositions
       .filter(composition => composition.rows.some(row => isLegacyRow(component, row)))
       .map(composition => composition.presetId)

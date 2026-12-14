@@ -60,9 +60,9 @@ const COMPONENTS = [
     id: 'skill-filesystem-plus',
     rowId: 'skill-filesystem-plus',
     title: 'skill-filesystem-plus',
-    subtitle: '增量补充内置 skill-filesystem 的技能根（内置保留并优先）',
+    subtitle: '全局增量补充内置 skill-filesystem 的技能根（内置保留并优先）',
     kind: 'skills',
-    takeoverMode: 'augment',
+    takeoverMode: 'none',
   },
 ]
 
@@ -649,6 +649,8 @@ function ComponentCard(props) {
 
   const mounted = componentStatus ? componentStatus.mounted === true : false
   const everMounted = componentStatus ? componentStatus.everMounted === true : false
+  // A global-layer component has no preset selection: it applies everywhere.
+  const globalComponent = component.takeoverMode === 'none'
   const inherited = value.useGlobalPresets !== false
 
   return h(
@@ -673,42 +675,49 @@ function ComponentCard(props) {
           h(
             'div',
             { className: 'dppSection' },
-            h('div', { className: 'dppSectionTitle' }, '生效范围（agent 预设）'),
-            h(
-              'div',
-              { className: 'dppChips' },
-              h('button', {
-                type: 'button',
-                className: 'dppBtn' + (inherited ? ' dppBtnPrimary' : ''),
-                disabled,
-                onClick: () => setValue({ useGlobalPresets: true }),
-              }, '继承全局'),
-              h('button', {
-                type: 'button',
-                className: 'dppBtn' + (inherited ? '' : ' dppBtnPrimary'),
-                disabled,
-                onClick: () => setValue({ useGlobalPresets: false }),
-              }, '单独指定'),
-            ),
-            inherited
-              ? h('div', { className: 'dppHint' }, '使用「全局配置」里的预设选择。')
+            h('div', { className: 'dppSectionTitle' }, '生效范围'),
+            globalComponent
+              ? h('div', { className: 'dppHint' }, '全局生效：所有预设与所有会话都使用本插件的技能根；内置 skill-filesystem 保留，同名技能仍由内置优先。')
               : h(
                   'div',
                   null,
-                  h(ModePicker, {
-                    value: value.presetsMode || 'list',
-                    disabled,
-                    onChange: next => setValue({ presetsMode: next }),
-                  }),
-                  (value.presetsMode || 'list') === 'list'
-                    ? h(PresetPicker, {
-                        presets,
-                        selected: value.presets || [],
-                        disabled,
-                        onChange: next => setValue({ presets: next }),
-                      })
-                    : null,
-                ),
+                  h('div', { className: 'dppSectionTitle' }, 'agent 预设'),
+                  h(
+                    'div',
+                    { className: 'dppChips' },
+                    h('button', {
+                      type: 'button',
+                      className: 'dppBtn' + (inherited ? ' dppBtnPrimary' : ''),
+                      disabled,
+                      onClick: () => setValue({ useGlobalPresets: true }),
+                    }, '继承全局'),
+                    h('button', {
+                      type: 'button',
+                      className: 'dppBtn' + (inherited ? '' : ' dppBtnPrimary'),
+                      disabled,
+                      onClick: () => setValue({ useGlobalPresets: false }),
+                    }, '单独指定'),
+                  ),
+                  inherited
+                    ? h('div', { className: 'dppHint' }, '使用「全局配置」里的预设选择。')
+                    : h(
+                        'div',
+                        null,
+                        h(ModePicker, {
+                          value: value.presetsMode || 'list',
+                          disabled,
+                          onChange: next => setValue({ presetsMode: next }),
+                        }),
+                        (value.presetsMode || 'list') === 'list'
+                          ? h(PresetPicker, {
+                              presets,
+                              selected: value.presets || [],
+                              disabled,
+                              onChange: next => setValue({ presets: next }),
+                            })
+                          : null,
+                      ),
+                  ),
           ),
           h(
             'div',
@@ -716,15 +725,20 @@ function ComponentCard(props) {
             h('div', { className: 'dppSectionTitle' }, '组件参数'),
             h(ComponentParams, { component, value, disabled, onChange: setValue }),
           ),
-          h(
-            'div',
-            { className: 'dppSection' },
-            h('div', { className: 'dppSectionTitle' }, '当前接管状态'),
-            h(TakeoverChips, { componentId: component.id, presets, takeoverMode: component.takeoverMode }),
-            mounted
-              ? null
-              : h('div', { className: 'dppHint' }, '组件未启用：接管不会生效。可在侧栏「插件」页把该行打开。'),
-          ),
+          globalComponent
+            ? null
+            : h(
+                'div',
+                { className: 'dppSection' },
+                h('div', { className: 'dppSectionTitle' }, '当前接管状态'),
+                h(TakeoverChips, { componentId: component.id, presets, takeoverMode: component.takeoverMode }),
+                mounted
+                  ? null
+                  : h('div', { className: 'dppHint' }, '组件未启用：接管不会生效。可在侧栏「插件」页把该行打开。'),
+              ),
+          globalComponent && !mounted
+            ? h('div', { className: 'dppHint' }, '组件未启用：可在侧栏「插件」页把该行打开。')
+            : null,
           h(
             'div',
             { className: 'dppActions' },
@@ -799,6 +813,13 @@ function DshPlusPage(props) {
     const value = (draft.components || {})[componentId]
     const component = COMPONENTS.find(item => item.id === componentId)
     const patch = clone(value)
+    // A global-layer component has no preset selection; drop stale keys a
+    // hand-edited profile may still carry.
+    if (component && component.takeoverMode === 'none') {
+      delete patch.useGlobalPresets
+      delete patch.presetsMode
+      delete patch.presets
+    }
     if (component && component.kind === 'skills' && Array.isArray(patch.parentDirs)) {
       patch.parentDirs = patch.parentDirs.filter(dir => dir && typeof dir.name === 'string' && dir.name.trim().length > 0)
       if (patch.parentDirs.length === 0) delete patch.parentDirs
@@ -878,7 +899,7 @@ function DshPlusPage(props) {
           'div',
           { className: 'dppHead' },
           h('h2', { className: 'dppTitle' }, 'DSH Plus'),
-          h('p', { className: 'dppIntro' }, '内置插件的增强替代：每个组件可单独开关，按 agent 预设接管。配置写入当前 profile 的 cordis.patch.yml。'),
+          h('p', { className: 'dppIntro' }, '内置插件的增强替代：每个组件可单独开关。指令注入按 agent 预设接管，技能发现全局生效。配置写入当前 profile 的 cordis.patch.yml。'),
         )
       : null,
 
@@ -910,7 +931,7 @@ function DshPlusPage(props) {
         { type: 'button', className: 'dppCardHead', onClick: () => toggleOpen('global') },
         h('span', { className: 'dppCardText' },
           h('span', { className: 'dppCardTitle' }, '全局配置'),
-          h('span', { className: 'dppCardSub' }, '所有组件的默认接管范围；组件可单独覆盖。'),
+          h('span', { className: 'dppCardSub' }, 'agent-instructions-plus 的默认接管范围；技能组件全局生效，不受此影响。'),
         ),
         h('span', { className: 'dppTag' }, `${presets.length} 个预设`),
         h(Chevron, { open: openIds.includes('global') }),
@@ -934,7 +955,7 @@ function DshPlusPage(props) {
                 })
               : null,
             h('div', { className: 'dppHint' },
-              '接管 = 在该预设的组合里禁用内置行、加入本插件的行；取消后内置实现自动恢复。改动影响之后新建的会话。'),
+              '接管 = 在该预设的组合里禁用内置 agent-instructions 行、加入本插件的行；取消后内置实现自动恢复。改动影响之后新建的会话。技能组件在所有预设下都生效，无需选择。'),
             h('div', { className: 'dppActions' },
               h('button', { type: 'button', className: 'dppBtn dppBtnPrimary', disabled, onClick: saveGlobal }, '保存全局配置'),
               h('button', { type: 'button', className: 'dppBtn', disabled: busy, onClick: reconcileNow }, '立即应用'),

@@ -6,7 +6,7 @@
 |---|---|---|
 | `dsh-plugins-plus` | — | 核心行：唯一持有配置 schema、接管引擎、只读状态接口 |
 | `agent-instructions-plus` | `agent-instructions` | AGENTS.md 注入：四层扫描（cwd / 项目 / 逐级上级 / 全局）+ 可编辑文件名与预算 |
-| `skill-filesystem-plus` | `skill-filesystem` | 技能发现增量：内置保留并优先，只补内置未覆盖的根（可编辑上级目录名） |
+| `skill-filesystem-plus` | `skill-filesystem` | 技能发现（全局增量）：内置保留并优先，只补内置未覆盖的根（可编辑上级目录名），无需选择预设 |
 
 组件命名规则：**官方行 id + `-plus`**。以后新增组件 = 加一个 `exports`、加一行 `cordis.patch.yml`、加一处 schema、加一处 UI，无需新包、无需再装。
 
@@ -28,8 +28,8 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 
 侧栏「插件」页 → `DSH Plugins Plus` 卡片 → 打开要用的组件行开关。组件的启用状态就是那一行的开关：
 
-- 打开 `skill-filesystem-plus` → 引擎在选中的预设里**保留**内置 `skill-filesystem` 行，并加入本插件的发现行（增量：内置负责它的标准根且同名优先，本插件只补内置不扫描的根）；
-- 关掉它 → 引擎撤销这些改动（撤到与 shipped 组合等价时，覆盖行会被 DSH 自己删掉）。
+- 打开 `skill-filesystem-plus` → 组件行直接向全局技能注册表注册 provider，**所有预设与所有会话**都使用本插件的技能根；不动任何预设（早期版本插在预设里的行会被引擎清掉）。内置 `skill-filesystem` 继续负责它的标准根，同名技能仍由内置优先；
+- 关掉它 → provider 卸载，技能目录回到内置；预设组合不发生变化。
 
 ## 配置（设置 → DSH Plus）
 
@@ -60,11 +60,11 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 
 | 维度 | 内置 | 本插件 |
 |---|---|---|
-| 生效范围 | 所有预设 | 只在勾选的预设里（可全局=全部） |
+| 生效范围 | 所有预设 | 指令注入：只在勾选的预设里；技能发现：全局（所有预设） |
 | 向上扫描 | 只到项目根（`.git`） | `scanProject` 或 `scanParents`（一路到 `/`）二选一 |
 | cwd / 全局层 | 固定 | 独立开关 |
 | 全局指令源 | `~/.dsh/AGENTS.md`（0.3 起两个 home） | 两个 home（`dshHome` / `agentsHome`）+ 可编辑文件名，所有层共用一份候选列表 |
-| 技能根 | 固定（`<项目根>/.dsh|.agents`、`~/.dsh|.agents`） | 增量补充：内置保留并优先，本插件扫内置未覆盖的根（上级目录名可增删改 + 排序） |
+| 技能根 | 固定（`<项目根>/.dsh|.agents`、`~/.dsh|.agents`） | 全局增量：内置保留并优先，本插件扫内置未覆盖的根（上级目录名可增删改 + 排序） |
 | 配置位置 | 各自 JSON 文件 | DSH 设置（profile patch） |
 
 ## 从旧的两个插件迁移

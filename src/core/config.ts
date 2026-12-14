@@ -72,8 +72,14 @@ export interface AgentInstructionsConfig extends ComponentCommonConfig {
   readonly maxSourceBytes: number
 }
 
-/** skill-filesystem-plus settings: where skills are discovered. */
-export interface SkillFilesystemConfig extends ComponentCommonConfig {
+/**
+ * skill-filesystem-plus settings: where skills are discovered.
+ *
+ * The component is a global-layer provider (its activator row registers into
+ * `ctx.skills` in the global layer), so it has no preset selection of its own:
+ * it applies to every preset.
+ */
+export interface SkillFilesystemConfig {
   /** Scan the session working directory (highest priority). */
   readonly scanCwd: boolean
   /** Scan the nearest `.git`-bearing ancestor (medium, exclusive with scanParents). */
@@ -136,9 +142,6 @@ export const COMPONENT_DEFAULTS: ComponentsConfig = {
     maxSourceBytes: DEFAULT_MAX_SOURCE_BYTES,
   },
   'skill-filesystem-plus': {
-    useGlobalPresets: true,
-    presetsMode: 'list',
-    presets: [],
     scanCwd: true,
     scanProject: true,
     scanParents: false,
@@ -190,7 +193,6 @@ export const Config = z.object({
         maxSourceBytes: z.number().default(DEFAULT_MAX_SOURCE_BYTES),
       }),
       'skill-filesystem-plus': z.object({
-        ...componentCommonFields,
         scanCwd: z.boolean().default(true),
         scanProject: z.boolean().default(true),
         scanParents: z.boolean().default(false),
@@ -360,9 +362,6 @@ export function normalizeComponents(value: unknown): ComponentsConfig {
       maxSourceBytes: normalizePositiveNumber(instructions.maxSourceBytes, instructionDefaults.maxSourceBytes),
     },
     'skill-filesystem-plus': {
-      useGlobalPresets: skills.useGlobalPresets !== false,
-      presetsMode: normalizePresetsMode(skills.presetsMode),
-      presets: normalizePresetList(skills.presets),
       ...normalizeScanLayers(skills),
       parentDirs: normalizeParentDirs(skills.parentDirs, skillDefaults.parentDirs),
     },
@@ -408,7 +407,7 @@ export interface EffectivePresetSelection {
  */
 export function effectivePresetSelection(
   snapshot: PluginsPlusSnapshot,
-  componentId: keyof ComponentsConfig,
+  componentId: 'agent-instructions-plus',
 ): EffectivePresetSelection {
   const component = snapshot.components[componentId]
   if (component.useGlobalPresets) {

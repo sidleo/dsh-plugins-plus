@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "skill-filesystem-plus",
-    "description": "Augments the built-in skill discovery in selected presets: the built-in stays in charge and wins name collisions, this bundle adds the roots it does not scan (editable parent directory names)."
+    "description": "Globally augments the built-in skill discovery: the built-in stays in charge and wins name collisions, this bundle adds the roots it does not scan (editable parent directory names), for every preset and every session."
   }
 }

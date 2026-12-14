@@ -6,9 +6,9 @@
 
 ## 项目是什么
 
-- **包名**：`@sidleo3/dsh-plugins-plus`（v0.3.1）
+- **包名**：`@sidleo3/dsh-plugins-plus`（v0.3.2）
 - **仓库**：GitHub `sidleo/dsh-plugins-plus`（分支 `main`）
-- **组件**：`agent-instructions-plus`（替代 `agent-instructions`，`takeover: replace`）、`skill-filesystem-plus`（增量补充 `skill-filesystem`，`takeover: augment`）；命名规则 = 官方行 id + `-plus`
+- **组件**：`agent-instructions-plus`（替代 `agent-instructions`，`takeover: replace`）、`skill-filesystem-plus`（全局增量补充 `skill-filesystem`，`takeover: none`）；命名规则 = 官方行 id + `-plus`
 - **核心行**：`dsh-plugins-plus` — 唯一常开行，持有配置 schema、接管引擎、只读状态接口
 - **取代**：`@sidleo3/agent-instructions-plus@0.3.4` 与 `@sidleo3/skill-filesystem-plus@0.2.5`（两个旧包保留但停止更新）
 
@@ -109,7 +109,7 @@ npx tsc --noEmit
 25. **技能 frontmatter 必须严格解析**：第一行必须是 `---`、必须有整行闭合的 `---`、YAML 必须合法，正文取闭合行之后（**不要**用 `split('---')` / `parseDocument(整份文件)`——前者会在正文第一个 Markdown 分隔线处截断，后者会把没有 frontmatter 的说明文件当技能收、把坏 YAML 当合法）。调用策略布尔按原版认 `true/false/yes/no/on/off` 与数字 `1`/`0`；遗留驼峰键（`disableModelInvocation`/`modelInvocable`/`userInvocable`）与非法值必须**丢弃整个技能**，不能静默放行——放行的后果是作者以为已对模型隐藏、实际没隐藏。回归断言在 `pnpm smoke` 的「skill parsing keeps the body and rejects malformed frontmatter」。
 26. **技能 rank 必须低于 `@deepseek-ai/dsh-skill` 的 `RUNTIME_RANK = 250`**：项目层用 100/200（cwd / 项目根，`parents` 用 200+depth 保证 24 层也不越界），用户层 400+。写成 300 会让项目技能在同名时输给 `ctx.skills.register()` 的内嵌技能——原版项目层是 100/200，项目技能赢。改 rank 前先看 `dsh-skill/src/index.ts` 的 `RUNTIME_RANK` 与 `BUNDLED_SKILL_RANK`。
 27. **全局指令有两个 home，不是一个；候选文件名与项目层共用同一份配置**：`instructionFileCandidates` / `localInstructionFileCandidates` 对 `~/.dsh`（`dshHome`）、`~/.agents`（`agentsHome`）和被扫目录同时生效（默认 `AGENTS.md`、`CLAUDE.md`、`AGENTS.local.md`、`CLAUDE.local.md`）。两个 home 同属一个 candidate group，按 trimmedDigest 去重（先 `~/.dsh`）。**注意 `scopeForDisplayPath` 只认固定 `~/.dsh/AGENTS.md` 形态**：全局层有多个候选时，`LoadedInstructionFile` 必须带 `scope`（loader 填 `user-global`/`agents-global`），消费方用 `scopeKeyForFile()` 而不是从 `displayPath` 反推——否则 `~/.dsh/CLAUDE.md` 会被当成项目路径、每次 reconcile 重复注入。展示文案对全局链写 "These user-global instructions apply to all work."（写成 `apply to work under \`user-global\`` 会让模型以为全局指令只在某个目录生效）。项目目录名撞上这两个 scope 名时，`escapeProjectDisplayPath` 给相对路径加 `./` 前缀。
-28. **组件的 `takeover` 语义：`replace` 还是 `augment`，取决于内置插件的接入方式**。`ComponentDescriptor.takeover` 默认 `replace`（禁用内置行 + 插入本插件的行，用于独占注入器 `agent-instructions`）；`skill-filesystem-plus` 是 `augment`——内置 `skill-filesystem` 行保留，本插件只**追加**一个 provider 行。写 augment 组件时必须同时做到三件事：**(a)** 引擎在激活时不写 `disabled: true`，并把早期 replace 版本写下的 `disabled` 恢复成 shipped 值（`restoreDisabled`）；**(b)** provider 的候选 `rank` 必须大于内置的全部 rank（内置 100/200/300/400/500/600 + `RUNTIME_RANK 250`），否则会抢掉内置同名技能——增量语义是「内置优先，本插件只补内置没有的」；**(c)** 排除内置已扫描的根（`<projectRoot>/.dsh|.agents/skills`、`~/.dsh|.agents/skills`），否则只多出重复候选、白白多扫一遍。`pnpm smoke` 有三条断言覆盖：augment 保留内置行、从 replace 恢复 `disabled`、停用时只移除自己的行（rank/根断言在 first-party semantics 节）。
+28. **组件的 `takeover` 语义：`replace` / `augment` / `none`，取决于内置插件的接入方式**。`replace`（默认）禁用内置行并插入本插件的行，用于独占注入器（`agent-instructions`）。`augment` 保留内置行、在同一个预设里再插入本插件的行，靠 rank 竞争同名——目前没有组件用它，但引擎与 smoke 保留了这条路径。`none` 表示组件**不进任何预设**：组件行本身就是全局 Loader 行，挂载时直接向全局层服务注册（`skill-filesystem-plus` 向 `ctx.skills` 注册 provider），所有预设与所有会话可见；引擎只负责清理早期版本插进预设的旧行。写 `none` 组件时必须同时做到：**(a)** `planPreset` 的激活阶段对该组件直接 `continue`（不插入行、不改 `disabled`），清理阶段仍要移除 legacy 行并恢复被置 `disabled` 的内置行；**(b)** 配置里不能有 `useGlobalPresets`/`presetsMode`/`presets`（schema、`normalizeComponents`、`effectivePresetSelection` 都要收窄到 instructions），否则读取配置会崩；**(c)** 同名优先级由**层**决定——全局层 provider 天然输给预设层内置 provider，这正是增量语义，rank 只在同层内比较。真实链路判据：`GET /api/dsh-plugins-plus/status` 里该组件 `global: true`（无 `selection`），预设的 `components[<id>].pipeline === false`。`pnpm smoke` 有断言覆盖：全局组件不产生 preset 行、清理旧行并恢复内置行、全局组件无 selection。
 
 ## 本地验证（一次性 scratch profile，不碰真实 profile）
 

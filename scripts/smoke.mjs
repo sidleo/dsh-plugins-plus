@@ -106,7 +106,7 @@ const baseSnapshot = {
 }
 
 check('a component inherits the global selection by default', () => {
-  const selection = bundle.effectivePresetSelection(baseSnapshot, 'skill-filesystem-plus')
+  const selection = bundle.effectivePresetSelection(baseSnapshot, 'agent-instructions-plus')
   assert.equal(selection.inherited, true)
   assert.deepEqual(selection.presets, ['yh-standard'])
 })
@@ -115,17 +115,19 @@ check('a component can select its own presets', () => {
   const snapshot = {
     ...baseSnapshot,
     components: bundle.normalizeComponents({
-      'skill-filesystem-plus': { useGlobalPresets: false, presetsMode: 'list', presets: ['ptc'] },
+      'agent-instructions-plus': { useGlobalPresets: false, presetsMode: 'list', presets: ['ptc'] },
     }),
   }
-  const selection = bundle.effectivePresetSelection(snapshot, 'skill-filesystem-plus')
+  const selection = bundle.effectivePresetSelection(snapshot, 'agent-instructions-plus')
   assert.equal(selection.inherited, false)
   assert.deepEqual(selection.presets, ['ptc'])
-  assert.deepEqual(
-    bundle.effectivePresetSelection(snapshot, 'agent-instructions-plus').presets,
-    ['yh-standard'],
-    'the other component keeps following the global selection',
-  )
+})
+
+check('a global component has no preset selection', () => {
+  const snapshot = bundle.normalizeComponents({
+    'skill-filesystem-plus': { useGlobalPresets: false, presetsMode: 'list', presets: ['ptc'], scanCwd: true },
+  })
+  assert.deepEqual(Object.keys(snapshot['skill-filesystem-plus']).sort(), ['parentDirs', 'scanCwd', 'scanGlobal', 'scanParents', 'scanProject'])
 })
 
 // ── Planner ──────────────────────────────────────────────────────────
@@ -249,9 +251,10 @@ check('both components share one composition', () => {
   })
   const ids = both.next.plugins.map(row => row.id)
   assert.equal(both.next.plugins.find(row => row.id === 'agent-instructions').disabled, true)
-  // skill is an augmenting component: the built-in row stays enabled.
+  // The skill component is global: it contributes no preset row at all.
   assert.equal(both.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
-  assert.deepEqual(ids.slice(-2), ['dsh-plugins-plus-agent-instructions', 'dsh-plugins-plus-skill-filesystem'])
+  assert.deepEqual(ids.filter(id => id.startsWith('dsh-plugins-plus-')), ['dsh-plugins-plus-agent-instructions'])
+  assert.deepEqual(both.activeComponents, ['agent-instructions-plus'])
   const shrunk = plan({
     base: both.next,
     inherited: shipped,
@@ -260,7 +263,7 @@ check('both components share one composition', () => {
   })
   assert.equal(shrunk.next.plugins.some(row => row.id === 'dsh-plugins-plus-agent-instructions'), false)
   assert.equal(shrunk.next.plugins.find(row => row.id === 'agent-instructions').disabled, undefined)
-  assert.equal(shrunk.next.plugins.some(row => row.id === 'dsh-plugins-plus-skill-filesystem'), true)
+  assert.equal(shrunk.next.plugins.some(row => row.id === 'dsh-plugins-plus-skill-filesystem'), false)
   assert.equal(shrunk.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
 })
 
@@ -323,12 +326,11 @@ check('rewrites an earlier release\'s pipeline row instead of duplicating it', (
     intents: [intent(skills, true), intent(instructions, false)],
   })
   const ids = planned.next.plugins.map(row => row.id)
-  assert.deepEqual(ids.filter(id => id.includes('pipeline') || id.startsWith('dsh-plugins-plus-')), [
-    'dsh-plugins-plus-skill-filesystem',
-  ])
+  assert.deepEqual(ids.filter(id => id.includes('pipeline') || id.startsWith('dsh-plugins-plus-')), [])
+  assert.equal(planned.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
 })
 
-check('an augmenting component keeps the built-in row and appends its pipeline row', () => {
+check('a global component contributes no preset row', () => {
   const planned = plan({
     base: shipped,
     inherited: shipped,
@@ -337,17 +339,18 @@ check('an augmenting component keeps the built-in row and appends its pipeline r
   })
   const rows = planned.next.plugins
   assert.equal(rows.find(row => row.id === 'skill-filesystem').disabled, undefined)
-  assert.deepEqual(rows.at(-1), {
-    id: 'dsh-plugins-plus-skill-filesystem',
-    name: '@sidleo3/dsh-plugins-plus/skill-filesystem/preset',
-  })
-  assert.deepEqual(planned.activeComponents, ['skill-filesystem-plus'])
+  assert.equal(rows.some(row => row.id?.startsWith('dsh-plugins-plus-')), false)
+  assert.deepEqual(planned.activeComponents, [])
+  assert.equal(planned.action, 'none')
 })
 
-check('an augmenting pass restores a built-in row an earlier release disabled', () => {
+check('cleans up a preset row an earlier release inserted for the global component', () => {
   const legacy = {
     ...shipped,
-    plugins: shipped.plugins.map(row => (row.id === 'skill-filesystem' ? { ...row, disabled: true } : row)),
+    plugins: [
+      ...shipped.plugins.map(row => (row.id === 'skill-filesystem' ? { ...row, disabled: true } : row)),
+      { id: 'dsh-plugins-plus-skill-filesystem', name: '@sidleo3/dsh-plugins-plus/skill-filesystem/preset' },
+    ],
   }
   const planned = plan({
     base: legacy,
@@ -355,25 +358,9 @@ check('an augmenting pass restores a built-in row an earlier release disabled', 
     overridden: true,
     intents: [intent(skills, true)],
   })
+  assert.equal(planned.next.plugins.some(row => row.id === 'dsh-plugins-plus-skill-filesystem'), false)
   assert.equal(planned.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
-})
-
-check('deactivating an augmenting component removes only its own row', () => {
-  const active = plan({
-    base: shipped,
-    inherited: shipped,
-    overridden: false,
-    intents: [intent(skills, true)],
-  })
-  const restored = plan({
-    base: active.next,
-    inherited: shipped,
-    overridden: true,
-    intents: [intent(skills, false)],
-  })
-  assert.equal(restored.next.plugins.some(row => row.id === 'dsh-plugins-plus-skill-filesystem'), false)
-  assert.equal(restored.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
-  assert.deepEqual(restored.next, shipped)
+  assert.deepEqual(planned.next, shipped)
 })
 
 check('reports a preset without the built-in row as not applicable', () => {
@@ -382,11 +369,11 @@ check('reports a preset without the built-in row as not applicable', () => {
     base: minimal,
     inherited: minimal,
     overridden: false,
-    intents: [intent(skills, true), intent(instructions, false)],
+    intents: [intent(instructions, true), intent(skills, true)],
   })
   assert.deepEqual(planned.activeComponents, [])
   assert.equal(planned.action, 'none')
-  assert.match(planned.problems.join(' '), /不含 skill-filesystem 行/)
+  assert.match(planned.problems.join(' '), /不含 agent-instructions 行/)
 })
 
 check('leaves rows alone while a component has never mounted', () => {
@@ -417,12 +404,18 @@ await checkAsync('repairs a broken preset that carries an earlier release\'s pip
       { id: 'agent-instructions-plus-pipeline', name: '@sidleo3/agent-instructions-plus/preset' },
     ],
   }
+  const shippedPreset = {
+    plugins: [
+      { id: 'persona', name: '@deepseek-ai/dsh-persona' },
+      { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
+    ],
+  }
   const compositions = [
     {
       presetId: 'yh-standard',
       rowId: 'preset-yh-standard',
       broken: 'skill-filesystem-plus-pipeline (@sidleo3/skill-filesystem-plus/preset): never started',
-      inherited: {},
+      inherited: shippedPreset,
       override: stale,
       overridden: true,
       base: stale,
@@ -437,7 +430,7 @@ await checkAsync('repairs a broken preset that carries an earlier release\'s pip
     editor: {
       configuration: () => [],
       edit: async (_rowId, change) => {
-        written.push(await change(stale, {}))
+        written.push(await change(stale, shippedPreset))
       },
     },
     components: bundle.COMPONENTS,
@@ -457,7 +450,8 @@ await checkAsync('repairs a broken preset that carries an earlier release\'s pip
     const ids = written[0].plugins.map(row => row.id)
     assert.ok(!ids.includes('skill-filesystem-plus-pipeline'), 'the discontinued row must be gone')
     assert.ok(!ids.includes('agent-instructions-plus-pipeline'), 'the discontinued row must be gone')
-    assert.ok(ids.includes('dsh-plugins-plus-skill-filesystem'), 'the current pipeline row must be present')
+    assert.ok(!ids.includes('dsh-plugins-plus-skill-filesystem'), 'the global component must not gain a preset row')
+    assert.equal(written[0].plugins.find(row => row.id === 'skill-filesystem').disabled, undefined, 'the built-in row must be usable again')
   })
 })
 
@@ -534,9 +528,8 @@ check('seeds only the fields the profile does not declare', () => {
   })
   assert.equal(seed.components['skill-filesystem-plus'].scanCwd, undefined, 'an explicit value must not be overwritten')
   assert.deepEqual(seed.components['skill-filesystem-plus'].parentDirs, [{ name: '.dsh' }, { name: '.pi' }])
-  assert.deepEqual(Object.keys(seed.adoptedPresets), ['skill-filesystem-plus'])
-  assert.deepEqual(seed.components['skill-filesystem-plus'].presets, ['yh-standard'])
-  assert.equal(seed.components['skill-filesystem-plus'].useGlobalPresets, false)
+  assert.equal(seed.adoptedPresets, undefined, 'a global component has no preset selection to adopt')
+  assert.equal(seed.components['skill-filesystem-plus'].presets, undefined)
 })
 
 check('does not adopt a takeover the user already re-selected', () => {
@@ -775,7 +768,7 @@ checkRender('renders the Settings section with both component cards', 'settings.
 checkRender(
   'renders the skill component page',
   'plugins.row.config:@sidleo3/dsh-plugins-plus#skill-filesystem-plus',
-  ['继承全局', '上级目录名', '保存', '恢复默认'],
+  ['全局生效', '上级目录名', '保存', '恢复默认'],
 )
 
 checkRender(

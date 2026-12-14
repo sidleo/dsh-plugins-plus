@@ -45,8 +45,11 @@ export interface ComponentView {
   readonly mounted: boolean
   /** Whether it has been loaded at least once in this process. */
   readonly everMounted: boolean
-  /** Preset selection in force, with its source. */
-  readonly selection: EffectivePresetSelection
+  /**
+   * Preset selection in force, with its source. Absent for a global-layer
+   * component (it applies to every preset and has no selection).
+   */
+  readonly selection?: EffectivePresetSelection
 }
 
 /** The bundle service: configuration plus component registry. */
@@ -89,12 +92,16 @@ export class PluginsPlusService extends Service {
   /** @returns every component this bundle ships, mounted or not. */
   componentView(ids: readonly string[]): ComponentView[] {
     const snapshot = this.snapshot()
-    return ids.map(id => ({
-      id,
-      mounted: this.mountedIds.has(id),
-      everMounted: this.everMountedIds.has(id),
-      selection: effectivePresetSelection(snapshot, id as keyof ComponentsConfig),
-    }))
+    return ids.map(id => {
+      const base = {
+        id,
+        mounted: this.mountedIds.has(id),
+        everMounted: this.everMountedIds.has(id),
+      }
+      return id === 'agent-instructions-plus'
+        ? { ...base, selection: effectivePresetSelection(snapshot, id) }
+        : base
+    })
   }
 
   /** @returns the ids of the components whose activator row is loaded. */
@@ -107,9 +114,13 @@ export class PluginsPlusService extends Service {
     return this.everMountedIds
   }
 
-  /** @returns the preset selection one component uses. */
-  selection(componentId: string): EffectivePresetSelection {
-    return effectivePresetSelection(this.snapshot(), componentId as keyof ComponentsConfig)
+  /**
+   * @param componentId - component to inspect.
+   * @returns the preset selection it uses; undefined for a global component.
+   */
+  selection(componentId: string): EffectivePresetSelection | undefined {
+    if (componentId !== 'agent-instructions-plus') return undefined
+    return effectivePresetSelection(this.snapshot(), componentId)
   }
 
   /** @returns the instruction-discovery settings in force. */

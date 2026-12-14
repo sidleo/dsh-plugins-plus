@@ -175,6 +175,9 @@ function startEngine(
     everMounted: () => service.everMountedComponents(),
     selection: componentId => {
       const selection = service.selection(componentId)
+      // Global-layer components never reach here: `reconcile` leaves them
+      // inactive in every preset.
+      if (selection === undefined) return { mode: 'none', presets: [] }
       return { mode: selection.mode, presets: selection.presets }
     },
     log,
@@ -331,14 +334,17 @@ async function statusOf(ctx: Context, service: PluginsPlusService, state: Bundle
   const snapshot = service.snapshot()
   const components = COMPONENTS.map(component => {
     const selection = service.selection(component.id)
-    return {
+    const base = {
       id: component.id,
       builtinRowId: component.builtinRowId,
       pipelineRowId: component.pipelineRowId,
       mounted: service.mountedComponents().has(component.id),
       everMounted: service.everMountedComponents().has(component.id),
-      selection: { inherited: selection.inherited, mode: selection.mode, presets: selection.presets },
     }
+    // A global-layer component applies to every preset and has no selection.
+    return selection === undefined
+      ? { ...base, global: true }
+      : { ...base, selection: { inherited: selection.inherited, mode: selection.mode, presets: selection.presets } }
   })
 
   const presets = compositions.map(composition => {

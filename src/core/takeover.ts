@@ -167,6 +167,9 @@ export function planPreset(input: PlanInput): PresetPlan {
     const applicable = shipped.some(row => row.id === component.builtinRowId)
       || rowsOf(input.base).some(row => row.id === component.builtinRowId)
     if (!active) continue
+    // A global-layer component contributes no preset row; the deactivation
+    // loop below still removes rows earlier releases inserted for it.
+    if ((component.takeover ?? 'replace') === 'none') continue
     if (!applicable) {
       problems.push(`${component.id}: 预设不含 ${component.builtinRowId} 行，无需接管`)
       continue
@@ -301,11 +304,17 @@ export async function reconcile(
       deps.components.some(component => ownsRow(component, row)),
     )) continue
     const intents: ComponentIntent[] = deps.components.map(component => {
+      const isMounted = mounted.has(component.id)
+      // A `none` component lives in the global layer, not in any preset: it is
+      // never active here, but a managed pass still cleans up rows an earlier
+      // release inserted.
+      if (component.takeover === 'none') {
+        return { component, active: false, manageable: isMounted || everMounted.has(component.id) }
+      }
       const selection = deps.selection(component.id)
       const wanted =
         selection.mode === 'all'
         || (selection.mode === 'list' && selection.presets.includes(composition.presetId))
-      const isMounted = mounted.has(component.id)
       return {
         component,
         active: wanted && isMounted,
