@@ -233,12 +233,17 @@ export async function computeRoots(
 ): Promise<SkillRoot[]> {
   const roots: SkillRoot[] = []
   const seen = new Set<string>()
+  // Roots the built-in provider already owns. In the augmenting composition the
+  // built-in row keeps running, so scanning its roots again would only add
+  // duplicate candidates for the registry to throw away.
+  const builtInRoots = new Set<string>()
   const pushRoot = (base: string, rankBase: number, source: string): void => {
     if (!base) return
     for (let pi = 0; pi < cfg.parentDirs.length; pi++) {
       const name = cfg.parentDirs[pi].name
       if (name.includes('/') || name.includes('\\') || name === '.' || name === '..') continue
       const root = join(base, name, 'skills')
+      if (builtInRoots.has(root)) continue
       if (seen.has(root)) continue
       seen.add(root)
       roots.push({ root, rank: rankBase + pi, source })
@@ -260,18 +265,31 @@ export async function computeRoots(
     return cwdPath
   }
 
-  // Rank order mirrors the first-party filesystem provider: project roots
-  // (100/200) outrank `ctx.skills.register()` contributions (RUNTIME_RANK 250),
-  // and user roots (400+) rank last. A project skill must win a name collision
-  // with a runtime-registered one.
-  if (cfg.scanCwd && cwd) pushRoot(cwd, 100, 'cwd')
+  // The built-in provider scans `<projectRoot>/.dsh/skills`,
+  // `<projectRoot>/.agents/skills`, `<dshHome>/skills` and `<agentsHome>/skills`
+  // (first-party 0.3). Record them so the extra roots never duplicate them.
+  const projectRoot = cwd === undefined ? undefined : await projectRootOf(cwd)
+  const home = deps.home?.()
+  if (projectRoot !== undefined) {
+    builtInRoots.add(join(projectRoot, '.dsh', 'skills'))
+    builtInRoots.add(join(projectRoot, '.agents', 'skills'))
+  }
+  if (home !== undefined) {
+    builtInRoots.add(join(home, '.dsh', 'skills'))
+    builtInRoots.add(join(home, '.agents', 'skills'))
+  }
+
+  // Ranks stay ABOVE every first-party rank (100/200/300/400/500/600) so a
+  // name collision always resolves to the built-in skill: this provider only
+  // contributes skills the built-in does not have.
+  if (cfg.scanCwd && cwd) pushRoot(cwd, 1000, 'cwd')
   if (cwd) {
     if (cfg.scanProject) {
-      pushRoot(await projectRootOf(cwd), 200, 'project')
+      pushRoot(projectRoot ?? cwd, 1200, 'project')
     } else if (cfg.scanParents) {
       let base = dirname(cwd)
       for (let depth = 0; base && base.length > 1 && depth < 24; depth++) {
-        pushRoot(base, 200 + depth, 'parents')
+        pushRoot(base, 1200 + depth, 'parents')
         const parent = dirname(base)
         if (parent === base) break
         base = parent
@@ -279,8 +297,7 @@ export async function computeRoots(
     }
   }
   if (cfg.scanGlobal) {
-    const home = deps.home?.()
-    if (home) pushRoot(home, 400, 'global')
+    if (home !== undefined) pushRoot(home, 1400, 'global')
   }
   roots.sort((a, b) => a.rank - b.rank)
   return roots

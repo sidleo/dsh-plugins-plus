@@ -20,6 +20,18 @@ export interface ComponentDescriptor {
   readonly id: string
   /** Id of the built-in Loader row this component replaces inside a preset. */
   readonly builtinRowId: string
+  /**
+   * How the component relates to the built-in row:
+   *
+   * - `replace` (default): disable the built-in row and insert this bundle's
+   *   pipeline row in its place. Correct only when the built-in owns an
+   *   exclusive injection surface (agent-instructions).
+   * - `augment`: keep the built-in row and ADD this bundle's pipeline row.
+   *   Correct when the built-in registers into a shared registry and duplicate
+   *   names are resolved by rank (skill-filesystem): the built-in stays in
+   *   charge of its own roots, this bundle contributes extra ones.
+   */
+  readonly takeover?: 'replace' | 'augment'
   /** Id the engine writes for the session-plane row it adds to a preset. */
   readonly pipelineRowId: string
   /** Module the session-plane row loads. */
@@ -43,6 +55,7 @@ export const COMPONENTS: readonly ComponentDescriptor[] = [
   {
     id: 'skill-filesystem-plus',
     builtinRowId: 'skill-filesystem',
+    takeover: 'augment',
     pipelineRowId: 'dsh-plugins-plus-skill-filesystem',
     pipelineModule: '@sidleo3/dsh-plugins-plus/skill-filesystem/preset',
     legacyPipelineRowIds: ['skill-filesystem-plus-pipeline'],

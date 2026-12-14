@@ -166,19 +166,19 @@ const takeover = plan({
   base: shipped,
   inherited: shipped,
   overridden: false,
-  intents: [intent(skills, true), intent(instructions, false)],
+  intents: [intent(instructions, true), intent(skills, false)],
 })
 
 check('activation disables the built-in row and appends the pipeline row', () => {
   assert.equal(takeover.action, 'write')
   const rows = takeover.next.plugins
-  assert.equal(rows.find(row => row.id === 'skill-filesystem').disabled, true)
-  assert.equal(rows.find(row => row.id === 'agent-instructions').disabled, undefined)
+  assert.equal(rows.find(row => row.id === 'agent-instructions').disabled, true)
+  assert.equal(rows.find(row => row.id === 'skill-filesystem').disabled, undefined)
   assert.deepEqual(rows[rows.length - 1], {
-    id: 'dsh-plugins-plus-skill-filesystem',
-    name: '@sidleo3/dsh-plugins-plus/skill-filesystem/preset',
+    id: 'dsh-plugins-plus-agent-instructions',
+    name: '@sidleo3/dsh-plugins-plus/agent-instructions/preset',
   })
-  assert.deepEqual(takeover.activeComponents, ['skill-filesystem-plus'])
+  assert.deepEqual(takeover.activeComponents, ['agent-instructions-plus'])
 })
 
 check('preserves !!js markers and untouched rows verbatim', () => {
@@ -198,7 +198,7 @@ check('is idempotent: a second pass writes nothing', () => {
     base: takeover.next,
     inherited: shipped,
     overridden: true,
-    intents: [intent(skills, true), intent(instructions, false)],
+    intents: [intent(instructions, true), intent(skills, false)],
   })
   assert.equal(again.action, 'none')
 })
@@ -208,7 +208,7 @@ check('deactivation restores the shipped composition exactly', () => {
     base: takeover.next,
     inherited: shipped,
     overridden: true,
-    intents: [intent(skills, false), intent(instructions, false)],
+    intents: [intent(instructions, false), intent(skills, false)],
   })
   assert.equal(restored.action, 'write', 'the override must be rewritten so the editor can drop it')
   assert.deepEqual(restored.next, shipped, 'the rewritten config must equal the shipped layer, byte for byte')
@@ -219,25 +219,25 @@ check('deactivation leaves no `disabled: false` behind', () => {
     base: takeover.next,
     inherited: shipped,
     overridden: true,
-    intents: [intent(skills, false), intent(instructions, false)],
+    intents: [intent(instructions, false), intent(skills, false)],
   })
-  assert.equal(Object.hasOwn(restored.next.plugins.find(row => row.id === 'skill-filesystem'), 'disabled'), false)
+  assert.equal(Object.hasOwn(restored.next.plugins.find(row => row.id === 'agent-instructions'), 'disabled'), false)
 })
 
 check('a shipped `disabled` gate is restored, not dropped', () => {
   const inherited = {
     ...shipped,
     plugins: shipped.plugins.map(row =>
-      row.id === 'skill-filesystem' ? { ...row, disabled: { __jsExpr: 'false' } } : row,
+      row.id === 'agent-instructions' ? { ...row, disabled: { __jsExpr: 'false' } } : row,
     ),
   }
   const restored = plan({
-    base: { ...inherited, plugins: inherited.plugins.map(row => (row.id === 'skill-filesystem' ? { ...row, disabled: true } : row)) },
+    base: { ...inherited, plugins: inherited.plugins.map(row => (row.id === 'agent-instructions' ? { ...row, disabled: true } : row)) },
     inherited,
     overridden: true,
-    intents: [intent(skills, false), intent(instructions, false)],
+    intents: [intent(instructions, false), intent(skills, false)],
   })
-  assert.deepEqual(restored.next.plugins.find(row => row.id === 'skill-filesystem').disabled, { __jsExpr: 'false' })
+  assert.deepEqual(restored.next.plugins.find(row => row.id === 'agent-instructions').disabled, { __jsExpr: 'false' })
 })
 
 check('both components share one composition', () => {
@@ -249,7 +249,8 @@ check('both components share one composition', () => {
   })
   const ids = both.next.plugins.map(row => row.id)
   assert.equal(both.next.plugins.find(row => row.id === 'agent-instructions').disabled, true)
-  assert.equal(both.next.plugins.find(row => row.id === 'skill-filesystem').disabled, true)
+  // skill is an augmenting component: the built-in row stays enabled.
+  assert.equal(both.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
   assert.deepEqual(ids.slice(-2), ['dsh-plugins-plus-agent-instructions', 'dsh-plugins-plus-skill-filesystem'])
   const shrunk = plan({
     base: both.next,
@@ -259,7 +260,8 @@ check('both components share one composition', () => {
   })
   assert.equal(shrunk.next.plugins.some(row => row.id === 'dsh-plugins-plus-agent-instructions'), false)
   assert.equal(shrunk.next.plugins.find(row => row.id === 'agent-instructions').disabled, undefined)
-  assert.equal(shrunk.next.plugins.find(row => row.id === 'skill-filesystem').disabled, true)
+  assert.equal(shrunk.next.plugins.some(row => row.id === 'dsh-plugins-plus-skill-filesystem'), true)
+  assert.equal(shrunk.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
 })
 
 check('keeps a foreign row and a foreign tweak an override added', () => {
@@ -274,14 +276,14 @@ check('keeps a foreign row and a foreign tweak an override added', () => {
     base: foreign,
     inherited: shipped,
     overridden: true,
-    intents: [intent(skills, true)],
+    intents: [intent(instructions, true)],
   })
   assert.deepEqual(planned.next.plugins.find(row => row.id === 'persona').config, { prefix: 'custom' })
   assert.deepEqual(planned.next.plugins.find(row => row.id === 'other-plugin'), {
     id: 'other-plugin',
     name: '@acme/other-plugin',
   })
-  assert.equal(planned.next.plugins.find(row => row.id === 'skill-filesystem').disabled, true)
+  assert.equal(planned.next.plugins.find(row => row.id === 'agent-instructions').disabled, true)
 })
 
 check('follows an upstream row change instead of a stale copy', () => {
@@ -297,7 +299,7 @@ check('follows an upstream row change instead of a stale copy', () => {
     base: stale,
     inherited: upstream,
     overridden: true,
-    intents: [intent(skills, true)],
+    intents: [intent(instructions, true)],
   })
   assert.equal(
     planned.next.plugins.some(row => row.id === 'tool-new'),
@@ -324,6 +326,54 @@ check('rewrites an earlier release\'s pipeline row instead of duplicating it', (
   assert.deepEqual(ids.filter(id => id.includes('pipeline') || id.startsWith('dsh-plugins-plus-')), [
     'dsh-plugins-plus-skill-filesystem',
   ])
+})
+
+check('an augmenting component keeps the built-in row and appends its pipeline row', () => {
+  const planned = plan({
+    base: shipped,
+    inherited: shipped,
+    overridden: false,
+    intents: [intent(skills, true)],
+  })
+  const rows = planned.next.plugins
+  assert.equal(rows.find(row => row.id === 'skill-filesystem').disabled, undefined)
+  assert.deepEqual(rows.at(-1), {
+    id: 'dsh-plugins-plus-skill-filesystem',
+    name: '@sidleo3/dsh-plugins-plus/skill-filesystem/preset',
+  })
+  assert.deepEqual(planned.activeComponents, ['skill-filesystem-plus'])
+})
+
+check('an augmenting pass restores a built-in row an earlier release disabled', () => {
+  const legacy = {
+    ...shipped,
+    plugins: shipped.plugins.map(row => (row.id === 'skill-filesystem' ? { ...row, disabled: true } : row)),
+  }
+  const planned = plan({
+    base: legacy,
+    inherited: shipped,
+    overridden: true,
+    intents: [intent(skills, true)],
+  })
+  assert.equal(planned.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
+})
+
+check('deactivating an augmenting component removes only its own row', () => {
+  const active = plan({
+    base: shipped,
+    inherited: shipped,
+    overridden: false,
+    intents: [intent(skills, true)],
+  })
+  const restored = plan({
+    base: active.next,
+    inherited: shipped,
+    overridden: true,
+    intents: [intent(skills, false)],
+  })
+  assert.equal(restored.next.plugins.some(row => row.id === 'dsh-plugins-plus-skill-filesystem'), false)
+  assert.equal(restored.next.plugins.find(row => row.id === 'skill-filesystem').disabled, undefined)
+  assert.deepEqual(restored.next, shipped)
 })
 
 check('reports a preset without the built-in row as not applicable', () => {
@@ -895,24 +945,29 @@ await checkAsync('global homes honor the configurable candidate list', async () 
   assert.ok(loaded.rendered.text.includes(`${dshHome}/CLAUDE.md`), 'a global candidate keeps its own display name')
 })
 
-await checkAsync('skill roots keep project rank below the runtime registry rank', async () => {
-  const roots = await skillPreset.computeRoots(
-    { scanCwd: true, scanProject: true, scanParents: false, scanGlobal: true, parentDirs: [{ name: '.dsh' }, { name: '.agents' }] },
+await checkAsync('skill roots stay below built-in precedence and skip its standard roots', async () => {
+  const fs = {
+    async resolve(path) { return path },
+    async stat(path) { return path === '/tmp/dsh-plugins-plus-smoke-proj/.git' ? {} : undefined },
+    async readText() { return '' },
+    async listDir() { return [] },
+  }
+  const compute = parentDirs => skillPreset.computeRoots(
+    { scanCwd: true, scanProject: true, scanParents: false, scanGlobal: true, parentDirs },
     '/tmp/dsh-plugins-plus-smoke-proj/sub',
-    {
-      fs: {
-        async resolve(path) { return path },
-        async stat(path) { return path === '/tmp/dsh-plugins-plus-smoke-proj/.git' ? {} : undefined },
-        async readText() { return '' },
-        async listDir() { return [] },
-      },
-      home: () => '/tmp/dsh-plugins-plus-smoke-home',
-    },
+    { fs, home: () => '/tmp/dsh-plugins-plus-smoke-home' },
   )
-  const ranks = roots.map(root => root.rank)
-  assert.deepEqual(ranks, [100, 101, 200, 201, 400, 401])
-  const project = ranks.filter(rank => rank >= 200 && rank < 300)
-  assert.ok(project.every(rank => rank < 250), 'project skills must outrank dsh-skill RUNTIME_RANK 250')
+  const defaults = await compute([{ name: '.dsh' }, { name: '.agents' }])
+  assert.deepEqual(defaults.map(root => root.root), [
+    '/tmp/dsh-plugins-plus-smoke-proj/sub/.dsh/skills',
+    '/tmp/dsh-plugins-plus-smoke-proj/sub/.agents/skills',
+  ])
+  assert.ok(defaults.every(root => root.rank > 600), 'incremental roots must rank below every built-in rank')
+  const extra = await compute([{ name: '.dsh' }, { name: '.agents' }, { name: '.pi' }])
+  const extraRoots = extra.map(root => root.root)
+  assert.ok(extraRoots.includes('/tmp/dsh-plugins-plus-smoke-proj/.pi/skills'), 'a non-standard parent adds the project root')
+  assert.ok(extraRoots.includes('/tmp/dsh-plugins-plus-smoke-home/.pi/skills'), 'a non-standard parent adds the home root')
+  assert.ok(!extraRoots.includes('/tmp/dsh-plugins-plus-smoke-home/.dsh/skills'), 'the built-in home root is not scanned twice')
 })
 
 await checkAsync('skill parsing keeps the body and rejects malformed frontmatter', async () => {

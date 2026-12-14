@@ -8,7 +8,7 @@ One DeepSeek Harness (DSH) bundle that ships **independently switchable componen
 |---|---|---|
 | `dsh-plugins-plus` | — | Core row: owns the single configuration schema, the takeover engine, and the read-only status API |
 | `agent-instructions-plus` | `agent-instructions` | AGENTS.md injection: four scan layers (cwd / project / every ancestor / global) with editable file names and budgets |
-| `skill-filesystem-plus` | `skill-filesystem` | Skill discovery: four scan layers plus editable, orderable parent-directory names |
+| `skill-filesystem-plus` | `skill-filesystem` | Skill discovery, augmenting: the built-in stays in charge and wins collisions, this bundle adds the roots it does not scan |
 
 Component naming rule: **built-in row id + `-plus`**. Adding a component later means one more export, one more `cordis.patch.yml` row, one schema section and one UI section — no new package, nothing to install twice.
 
@@ -30,8 +30,8 @@ Restart DSH afterwards. Installation itself changes nothing: only the core row i
 
 Sidebar **Plugins** → the `DSH Plugins Plus` card → flip the row switch of the component you want.
 
-- Turning `skill-filesystem-plus` on makes the engine disable the built-in `skill-filesystem` row inside the selected presets and append this bundle's discovery row.
-- Turning it off undoes exactly that; the built-in implementation returns, and DSH deletes the override row entirely once the composition equals the shipped layer again.
+- Turning `skill-filesystem-plus` on makes the engine **keep** the built-in `skill-filesystem` row inside the selected presets and append this bundle's discovery row (augmenting: the built-in owns its standard roots and wins name collisions, this bundle only adds roots it does not scan).
+- Turning it off undoes exactly that; DSH deletes the override row entirely once the composition equals the shipped layer again.
 
 ## Configure (Settings → DSH Plus)
 
@@ -61,7 +61,7 @@ Writes go through DSH's own pipeline (`ctx.configForms` → settings → config 
 | Upward scan | stops at the project root (`.git`) | `scanProject` or `scanParents` (up to `/`), mutually exclusive |
 | cwd / global layer | fixed | independent switches |
 | Global instruction sources | `~/.dsh/AGENTS.md` (two homes since 0.3) | two homes (`dshHome` / `agentsHome`) with an editable candidate list shared by every layer |
-| Skill parent directories | fixed | add, edit, remove, reorder |
+| Skill roots | fixed (`<projectRoot>/.dsh|.agents`, `~/.dsh|.agents`) | augmented: the built-in stays and wins, this bundle scans the roots it does not cover (parent names add/edit/remove/reorder) |
 | Configuration | a JSON file per plugin | DSH Settings (profile patch) |
 
 ## Migrating from the two standalone plugins

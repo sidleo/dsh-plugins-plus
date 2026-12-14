@@ -54,13 +54,15 @@ const COMPONENTS = [
     title: 'agent-instructions-plus',
     subtitle: '替代内置 agent-instructions 的 AGENTS.md 注入',
     kind: 'instructions',
+    takeoverMode: 'replace',
   },
   {
     id: 'skill-filesystem-plus',
     rowId: 'skill-filesystem-plus',
     title: 'skill-filesystem-plus',
-    subtitle: '替代内置 skill-filesystem 的技能发现',
+    subtitle: '增量补充内置 skill-filesystem 的技能根（内置保留并优先）',
     kind: 'skills',
+    takeoverMode: 'augment',
   },
 ]
 
@@ -451,13 +453,15 @@ function ModePicker(props) {
 function TakeoverChips(props) {
   const presets = props.presets || []
   const id = props.componentId
+  const mode = props.takeoverMode === 'augment' ? 'augment' : 'replace'
   if (presets.length === 0) return h('div', { className: 'dppEmpty' }, '未发现预设。')
   return h(
     'div',
     { className: 'dppChips' },
     presets.map(preset => {
       const info = (preset.components || {})[id] || {}
-      const taking = info.pipeline === true && info.builtinDisabled === true
+      const taking = info.pipeline === true
+        && (mode === 'augment' ? info.builtinDisabled !== true : info.builtinDisabled === true)
       const label = preset.name ? `${preset.name}` : preset.id
       return h(
         'span',
@@ -467,7 +471,9 @@ function TakeoverChips(props) {
           title: info.applicable === false
             ? '该预设不含内置行，无需接管'
             : taking
-              ? '已接管：内置行已禁用，本插件的行已加入'
+              ? mode === 'augment'
+                ? '已加入：内置行保留并优先，本插件行提供额外技能根'
+                : '已接管：内置行已禁用，本插件的行已加入'
               : '未接管：使用内置实现',
         },
         `${taking ? '● ' : '○ '}${label}`,
@@ -532,7 +538,7 @@ function ComponentParams(props) {
           disabled,
           onClick: () => set({ parentDirs: [...dirs, { name: '' }] }),
         }, '+ 添加上级目录'),
-        h('div', { className: 'dppHint' }, '靠前优先。默认 .dsh、.agents；留空的名字会被忽略。'),
+        h('div', { className: 'dppHint' }, '靠前优先。默认 .dsh、.agents；留空的名字会被忽略。增量模式下内置 skill-filesystem 保留并优先（它负责 <项目根>/.dsh|.agents 与 ~/.dsh|.agents），这里只补充它不扫描的根。'),
       ),
     )
   }
@@ -714,7 +720,7 @@ function ComponentCard(props) {
             'div',
             { className: 'dppSection' },
             h('div', { className: 'dppSectionTitle' }, '当前接管状态'),
-            h(TakeoverChips, { componentId: component.id, presets }),
+            h(TakeoverChips, { componentId: component.id, presets, takeoverMode: component.takeoverMode }),
             mounted
               ? null
               : h('div', { className: 'dppHint' }, '组件未启用：接管不会生效。可在侧栏「插件」页把该行打开。'),

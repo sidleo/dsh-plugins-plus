@@ -172,9 +172,18 @@ export function planPreset(input: PlanInput): PresetPlan {
       continue
     }
     activeComponents.push(component.id)
-    rows = rows.map(row =>
-      row.id === component.builtinRowId ? { ...copyRow(row), disabled: true } : row,
-    )
+    const shippedBuiltin = shipped.find(row => row.id === component.builtinRowId)
+    if ((component.takeover ?? 'replace') === 'augment') {
+      // An augmenting component adds to a shared registry (skills), so the
+      // built-in row keeps running and keeps its own roots. Restore the
+      // shipped `disabled` value to undo a `disabled: true` written by an
+      // earlier replace-mode release.
+      rows = rows.map(row => (row.id === component.builtinRowId ? restoreDisabled(row, shippedBuiltin) : row))
+    } else {
+      rows = rows.map(row =>
+        row.id === component.builtinRowId ? { ...copyRow(row), disabled: true } : row,
+      )
+    }
     // Earlier releases wrote their own pipeline row; fold it into this one.
     rows = rows.filter(
       row => !(component.legacyPipelineRowIds.includes(row.id ?? '') || ownsLegacyModule(component, row)),
