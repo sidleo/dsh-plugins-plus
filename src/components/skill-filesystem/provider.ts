@@ -42,15 +42,112 @@ export interface ParsedSkill {
 /** A function that resolves the DSH home directory (e.g. `~/.dsh`), or undefined. */
 export type HomeResolver = () => string | undefined
 
+/**
+ * Coerce one strict frontmatter boolean.
+ *
+ * Follows the first-party parser: booleans, `1`/`0` (YAML numbers or quoted
+ * digits), and the `true/false/yes/no/on/off` spellings are accepted; any other
+ * value throws so the caller can reject the whole skill instead of silently
+ * letting a surface through.
+ * @param value - the raw frontmatter value.
+ * @returns the boolean, or undefined when the key is absent.
+ */
 export function frontmatterBoolean(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined
   if (typeof value === 'boolean') return value
+  if (value === 1 || value === '1') return true
+  if (value === 0 || value === '0') return false
   if (typeof value === 'string') {
     switch (value.toLowerCase()) {
-      case 'true': case 'yes': case 'on': case '1': return true
-      case 'false': case 'no': case 'off': case '0': return false
+      case 'true': case 'yes': case 'on': return true
+      case 'false': case 'no': case 'off': return false
     }
   }
+  throw new TypeError('frontmatter value must be a boolean')
+}
+
+/** Skill names accepted by the skill registry. */
+const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+/**
+ * Parse the leading `---` YAML block of a skill file.
+ *
+ * The block must start on the first line, close on a line that is exactly
+ * `---`, and parse as a YAML mapping; a malformed or missing block rejects the
+ * file instead of treating the Markdown as skill metadata.
+ * @param raw - whole file text.
+ * @returns parsed frontmatter and body, or undefined when there is no valid block.
+ */
+function parseFrontmatter(raw: string): { data: Record<string, unknown>; body: string } | undefined {
+  const firstLineEnd = raw.indexOf('\n')
+  if (firstLineEnd < 0) return undefined
+  const firstLine = raw.slice(0, firstLineEnd).replace(/\r$/, '')
+  if (firstLine !== '---') return undefined
+  const start = firstLineEnd + 1
+  const closing = findClosingFrontmatter(raw, start)
+  if (closing === undefined) return undefined
+  let doc: ReturnType<typeof parseDocument>
+  try {
+    doc = parseDocument(raw.slice(start, closing.start))
+  } catch {
+    return undefined
+  }
+  if (doc.errors.length > 0) return undefined
+  let data: unknown
+  try {
+    data = doc.toJSON()
+  } catch {
+    return undefined
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return undefined
+  return { data: data as Record<string, unknown>, body: raw.slice(closing.bodyStart) }
+}
+
+/**
+ * Locate the line that closes the frontmatter block.
+ * @param raw - whole file text.
+ * @param start - offset of the first line after the opening `---`.
+ * @returns offsets of the closing line and the body, or undefined when unclosed.
+ */
+function findClosingFrontmatter(raw: string, start: number): { start: number; bodyStart: number } | undefined {
+  let lineStart = start
+  while (lineStart <= raw.length) {
+    const nextNewline = raw.indexOf('\n', lineStart)
+    const lineEnd = nextNewline < 0 ? raw.length : nextNewline
+    const line = raw.slice(lineStart, lineEnd).replace(/\r$/, '')
+    if (line === '---') return { start: lineStart, bodyStart: nextNewline < 0 ? raw.length : nextNewline + 1 }
+    if (nextNewline < 0) return undefined
+    lineStart = nextNewline + 1
+  }
   return undefined
+}
+
+/**
+ * Resolve a skill's invocation policy from its frontmatter.
+ *
+ * Rejects the legacy camelCase spellings, which used to be silently accepted
+ * with the opposite meaning, and rejects non-boolean values.
+ * @param data - parsed frontmatter.
+ * @returns the resolved policy.
+ * @throws when a legacy key or an invalid boolean is present.
+ */
+function parseInvocationPolicy(data: Record<string, unknown>): { modelInvocable: boolean; userInvocable: boolean } {
+  rejectLegacyInvocationKey(data, 'disableModelInvocation', 'disable-model-invocation')
+  rejectLegacyInvocationKey(data, 'modelInvocable', 'disable-model-invocation')
+  rejectLegacyInvocationKey(data, 'userInvocable', 'user-invocable')
+  const disableModelInvocation = frontmatterBoolean(Object.hasOwn(data, 'disable-model-invocation')
+    ? data['disable-model-invocation']
+    : undefined)
+  const userInvocable = frontmatterBoolean(Object.hasOwn(data, 'user-invocable')
+    ? data['user-invocable']
+    : undefined)
+  return { modelInvocable: disableModelInvocation !== true, userInvocable: userInvocable !== false }
+}
+
+function rejectLegacyInvocationKey(data: Record<string, unknown>, legacy: string, canonical: string): void {
+  if (Object.hasOwn(data, legacy)) {
+    throw new Error(`frontmatter field "${legacy}" is unsupported; use "${canonical}"`)
+  }
 }
 
 export async function decodeSkill(
@@ -60,22 +157,27 @@ export async function decodeSkill(
   if (fs === undefined || path === undefined) return undefined
   let raw: string
   try { raw = await fs.readText(await fs.resolve(path)) } catch { return undefined }
-  let doc: ReturnType<typeof parseDocument>
-  try { doc = parseDocument(raw) } catch { return undefined }
-  const data = (() => { try { return (doc.toJSON() ?? {}) as Record<string, unknown> } catch { return {} as Record<string, unknown> } })()
+  const parsed = parseFrontmatter(raw)
+  if (parsed === undefined) return undefined
+  const { data } = parsed
   const n = data.name
   const desc = data.description
   const whenToUse = data.whenToUse
   if (typeof n !== 'string' || typeof desc !== 'string' || n.length === 0 || desc.length === 0) return undefined
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(n)) return undefined
-  const body = raw.split('---', 3).slice(2).join('---').replace(/^\n+/, '')
+  if (!SKILL_NAME.test(n)) return undefined
+  let invocation: { modelInvocable: boolean; userInvocable: boolean }
+  try {
+    invocation = parseInvocationPolicy(data)
+  } catch {
+    return undefined
+  }
   return {
     name: n,
     description: desc,
     ...(typeof whenToUse === 'string' && whenToUse.length > 0 ? { whenToUse } : {}),
-    modelInvocable: frontmatterBoolean(data['disable-model-invocation']) !== true,
-    userInvocable: frontmatterBoolean(data['user-invocable']) !== false,
-    content: body,
+    modelInvocable: invocation.modelInvocable,
+    userInvocable: invocation.userInvocable,
+    content: parsed.body.trim(),
     path,
   }
 }
@@ -158,14 +260,18 @@ export async function computeRoots(
     return cwdPath
   }
 
+  // Rank order mirrors the first-party filesystem provider: project roots
+  // (100/200) outrank `ctx.skills.register()` contributions (RUNTIME_RANK 250),
+  // and user roots (400+) rank last. A project skill must win a name collision
+  // with a runtime-registered one.
   if (cfg.scanCwd && cwd) pushRoot(cwd, 100, 'cwd')
   if (cwd) {
     if (cfg.scanProject) {
-      pushRoot(await projectRootOf(cwd), 300, 'project')
+      pushRoot(await projectRootOf(cwd), 200, 'project')
     } else if (cfg.scanParents) {
       let base = dirname(cwd)
       for (let depth = 0; base && base.length > 1 && depth < 24; depth++) {
-        pushRoot(base, 300 + depth * 10, 'parents')
+        pushRoot(base, 200 + depth, 'parents')
         const parent = dirname(base)
         if (parent === base) break
         base = parent
@@ -174,7 +280,7 @@ export async function computeRoots(
   }
   if (cfg.scanGlobal) {
     const home = deps.home?.()
-    if (home) pushRoot(home, 500, 'global')
+    if (home) pushRoot(home, 400, 'global')
   }
   roots.sort((a, b) => a.rank - b.rank)
   return roots

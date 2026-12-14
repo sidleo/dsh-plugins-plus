@@ -4,7 +4,7 @@
  * @module @sidleo3/agent-instructions-plus/render
  */
 
-import { basename, dirname } from 'node:path'
+import { basename, dirname, sep } from 'node:path'
 import type { InstructionFile, LoadedInstructionFile } from './files.ts'
 
 const SYSTEM_REMINDER_OPEN = '<system-reminder>'
@@ -86,13 +86,77 @@ function sectionText(file: LoadedInstructionFile): string {
   return `Instructions from: ${file.displayPath}\n\n${file.content}`
 }
 
-/** Directory component that identifies the single user-global instruction scope. */
+/** Directory component that identifies the DSH-home user-global instruction scope. */
 export const USER_GLOBAL_DIRECTORY = 'user-global'
 
+/** Directory component that identifies the shared agents-home instruction scope. */
+export const AGENTS_GLOBAL_DIRECTORY = 'agents-global'
+
 /**
- * File name of the single user-global instruction file under `$DSH_HOME`.
+ * Both user-global scopes, in precedence order: the DSH home first, then the
+ * shared agents home. Identical trimmed content renders once across the chain.
+ */
+export const USER_GLOBAL_DIRECTORIES = [USER_GLOBAL_DIRECTORY, AGENTS_GLOBAL_DIRECTORY] as const
+
+/**
+ * File name of the user-global instruction file under each home.
  */
 export const USER_GLOBAL_FILE = 'AGENTS.md'
+
+/**
+ * Whether a decoded scope directory is one of the user-global roots.
+ * @param directory - decoded scope directory.
+ * @returns true for `user-global` and `agents-global`.
+ */
+export function isUserGlobalDirectory(directory: string): boolean {
+  return directory === USER_GLOBAL_DIRECTORY || directory === AGENTS_GLOBAL_DIRECTORY
+}
+
+/**
+ * Whether a directory belongs to the user-global candidate chain.
+ * @param directory - decoded scope directory.
+ * @returns true for the user-global roots.
+ */
+export function inUserGlobalChain(directory: string): boolean {
+  return isUserGlobalDirectory(directory)
+}
+
+/**
+ * Candidate group of one decoded scope directory.
+ *
+ * Both user-global roots form ONE group: identical trimmed content renders once,
+ * as the earliest candidate, and an unobservable candidate preserves the
+ * last-good state of its group. Every project directory forms its own group.
+ * @param directory - decoded scope directory.
+ * @returns the shared group key of the user-global chain, or the directory itself.
+ */
+export function instructionCandidateGroup(directory: string): string {
+  return inUserGlobalChain(directory) ? USER_GLOBAL_DIRECTORY : directory
+}
+
+/** Directory names that {@link scopeForDisplayPath} reads as a user-global scope, not a project path. */
+const RESERVED_SCOPE_DIRECTORIES: ReadonlySet<string> = new Set(USER_GLOBAL_DIRECTORIES)
+
+/** First path component of a drive, such as `C:`, after which a separator makes a Windows path absolute. */
+const DRIVE_COMPONENT = /^[A-Za-z]:$/
+
+/**
+ * Keep a project-relative path out of the user-global scope namespace.
+ *
+ * A project directory whose name equals a user-global scope directory would
+ * otherwise resolve to the global root for probing and join the global
+ * candidate group for deduplication. A path that starts with a separator or a
+ * drive component would read as an absolute directory. Escaping the collision
+ * with a leading `.` keeps the file in its own project scope.
+ * @param relativePath - project-root-relative path using the platform separator.
+ * @returns the path, with a leading `.` component when its first component collides.
+ */
+export function escapeProjectDisplayPath(relativePath: string): string {
+  const separatorIndex = relativePath.search(/[\\/]/)
+  const first = separatorIndex < 0 ? relativePath : relativePath.slice(0, separatorIndex)
+  const collides = RESERVED_SCOPE_DIRECTORIES.has(first) || separatorIndex === 0 || DRIVE_COMPONENT.test(first)
+  return collides ? `.${sep}${relativePath}` : relativePath
+}
 
 /**
  * Derive the logical instruction scope from a model-facing path.
@@ -101,6 +165,7 @@ export const USER_GLOBAL_FILE = 'AGENTS.md'
  */
 export function scopeForDisplayPath(displayPath: string): string {
   if (displayPath === '~/.dsh/AGENTS.md' || displayPath === '$DSH_HOME/AGENTS.md') return USER_GLOBAL_DIRECTORY
+  if (displayPath === '~/.agents/AGENTS.md' || displayPath === '$AGENTS_HOME/AGENTS.md') return AGENTS_GLOBAL_DIRECTORY
   return dirname(displayPath)
 }
 
@@ -129,6 +194,19 @@ export function instructionScopeKey(displayPath: string): string {
 }
 
 /**
+ * Per-candidate scope key, preferring the scope the loader resolved.
+ *
+ * A global home may contribute more than one candidate name (`AGENTS.md`,
+ * `CLAUDE.md`, …), so deriving the scope from the display path alone would
+ * only recognize the fixed name and mis-file the rest as project paths.
+ * @param file - a loaded file (with its optional explicit scope) or any path pair.
+ * @returns the per-candidate scope key.
+ */
+export function scopeKeyForFile(file: { scope?: string; displayPath: string }): string {
+  return candidateScopeKey(file.scope ?? scopeForDisplayPath(file.displayPath), basename(file.displayPath))
+}
+
+/**
  * Recover the directory and candidate name that {@link candidateScopeKey} encoded.
  * @param scope - a per-candidate scope key.
  * @returns the directory scope and the candidate file name within it.
@@ -140,12 +218,15 @@ export function decodeScopeKey(scope: string): { directory: string; candidateNam
   return { directory: scope.slice(0, separator), candidateName: scope.slice(separator + 1) }
 }
 
-function additionalSectionText(file: LoadedInstructionFile): string {
-  const scope = scopeForDisplayPath(file.displayPath)
+function additionalSectionText(file: LoadedInstructionFile, scopeKey: string): string {
+  const { directory } = decodeScopeKey(scopeKey)
+  const applicability = inUserGlobalChain(directory)
+    ? 'These user-global instructions apply to all work.'
+    : `These instructions apply to work under \`${directory}\`.`
   return [
     `Additional instructions from: ${file.displayPath}`,
     '',
-    `These instructions apply to work under \`${scope}\`. Use them as guidance when relevant; more specific instructions take precedence. They do not override system, developer, or direct user instructions.`,
+    `${applicability} Use them as guidance when relevant; more specific instructions take precedence. They do not override system, developer, or direct user instructions.`,
     '',
     file.content,
   ].join('\n')
@@ -165,7 +246,7 @@ function baselineRenderStyle(files: LoadedInstructionFile[], replacePreviousBase
 
 function changedSectionText(item: ChangeRenderItem): string {
   const { change, file } = item
-  if (change.action === 'set') return additionalSectionText(file)
+  if (change.action === 'set') return additionalSectionText(file, change.scope)
   if (change.action === 'remove') {
     return `Instructions removed: ${change.path}\n\nThe previously loaded instructions from this file no longer apply.`
   }

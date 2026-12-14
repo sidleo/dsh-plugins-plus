@@ -64,6 +64,8 @@ export interface AgentInstructionsConfig extends ComponentCommonConfig {
   readonly projectRootMarkers: readonly string[]
   /** Harness home holding the fixed user-global instruction file. */
   readonly dshHome: string
+  /** Shared agents home holding the fixed user-global instruction file. */
+  readonly agentsHome: string
   /** UTF-8 byte budget for one rendered instruction batch. */
   readonly maxBytes: number
   /** Maximum bytes read from one instruction file. */
@@ -113,6 +115,7 @@ const DEFAULT_PROJECT_ROOT_MARKERS = ['.git']
 const DEFAULT_PARENT_DIRS = [{ name: '.dsh' }, { name: '.agents' }]
 const DEFAULT_MAX_BYTES = 65536
 const DEFAULT_MAX_SOURCE_BYTES = 1048576
+const DEFAULT_AGENTS_HOME = '~/.agents'
 
 /** Defaults for one component section, used for display and normalization. */
 export const COMPONENT_DEFAULTS: ComponentsConfig = {
@@ -128,6 +131,7 @@ export const COMPONENT_DEFAULTS: ComponentsConfig = {
     localInstructionFileCandidates: DEFAULT_LOCAL_INSTRUCTION_FILE_CANDIDATES,
     projectRootMarkers: DEFAULT_PROJECT_ROOT_MARKERS,
     dshHome: '~/.dsh',
+    agentsHome: DEFAULT_AGENTS_HOME,
     maxBytes: DEFAULT_MAX_BYTES,
     maxSourceBytes: DEFAULT_MAX_SOURCE_BYTES,
   },
@@ -181,6 +185,7 @@ export const Config = z.object({
         localInstructionFileCandidates: z.array(z.string()).default([...DEFAULT_LOCAL_INSTRUCTION_FILE_CANDIDATES]),
         projectRootMarkers: z.array(z.string()).default([...DEFAULT_PROJECT_ROOT_MARKERS]),
         dshHome: z.string().default('~/.dsh'),
+        agentsHome: z.string().default(DEFAULT_AGENTS_HOME),
         maxBytes: z.number().default(DEFAULT_MAX_BYTES),
         maxSourceBytes: z.number().default(DEFAULT_MAX_SOURCE_BYTES),
       }),
@@ -347,6 +352,10 @@ export function normalizeComponents(value: unknown): ComponentsConfig {
         typeof instructions.dshHome === 'string' && instructions.dshHome.trim().length > 0
           ? instructions.dshHome.trim()
           : instructionDefaults.dshHome,
+      agentsHome:
+        typeof instructions.agentsHome === 'string' && instructions.agentsHome.trim().length > 0
+          ? instructions.agentsHome.trim()
+          : instructionDefaults.agentsHome,
       maxBytes: normalizePositiveNumber(instructions.maxBytes, instructionDefaults.maxBytes),
       maxSourceBytes: normalizePositiveNumber(instructions.maxSourceBytes, instructionDefaults.maxSourceBytes),
     },

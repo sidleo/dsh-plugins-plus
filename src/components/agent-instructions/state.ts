@@ -15,6 +15,7 @@ import { instructionContentSha1, trimmedInstructionDigest } from './digest.ts'
 import { scanDirectories, scanDisplayBase } from './discovery.ts'
 import {
   descendantDirsBetween,
+  globalDisplayPath,
   readCandidateBounded,
   relativeDisplay,
   statCandidate,
@@ -23,10 +24,11 @@ import {
 import {
   candidateScopeKey,
   decodeScopeKey,
-  instructionScopeKey,
+  escapeProjectDisplayPath,
+  instructionCandidateGroup,
+  isUserGlobalDirectory,
   renderInstructionChanges,
-  USER_GLOBAL_DIRECTORY,
-  USER_GLOBAL_FILE,
+  scopeKeyForFile,
   type ChangeRenderItem,
   type AgentInstructionChange,
 } from './render.ts'
@@ -185,7 +187,7 @@ export function baselineInstructionState(files: LoadedInstructionFile[]): {
     const digest = instructionContentSha1(file.content)
     const change: AgentInstructionChange = {
       action: 'set',
-      scope: instructionScopeKey(file.displayPath),
+      scope: scopeKeyForFile(file),
       path: file.displayPath,
       digest,
     }
@@ -257,8 +259,12 @@ interface DirectoryScopes {
 }
 
 /**
- * Build the current configuration's baseline directory set (scan order, highest
- * priority first) with per-directory candidate scope keys.
+ * Build the current configuration's baseline directory set in rendering order
+ * (broadest first) with per-directory candidate scope keys.
+ *
+ * The two home layers expose only their fixed `AGENTS.md`, matching what the
+ * baseline loader reads; the selectable candidate names apply to project dirs.
+ *
  * @param config - normalized plugin configuration.
  * @param cwd - absolute session working directory.
  * @returns baseline directories with their candidate name lists.
@@ -270,9 +276,7 @@ export function baselineDirectories(config: InstructionScanConfig, cwd: string):
       scope: entry.scope,
       dir: entry.dir,
       displayBase: entry.displayBase,
-      candidates: entry.source === 'global'
-        ? [USER_GLOBAL_FILE]
-        : [...config.instructionFileCandidates, ...config.localInstructionFileCandidates],
+      candidates: [...config.instructionFileCandidates, ...config.localInstructionFileCandidates],
     })
   }
   return dirs
@@ -331,7 +335,7 @@ export async function reconcileInstructionContext(
   for (const scope of effective.keys()) {
     if (!options.includeBaselineScopes && baselineScopes.has(scope)) continue
     const { directory } = decodeScopeKey(scope)
-    if (directory === USER_GLOBAL_DIRECTORY) scopes.add(candidateScopeKey(USER_GLOBAL_DIRECTORY, USER_GLOBAL_FILE))
+    if (isUserGlobalDirectory(directory)) scopes.add(scope)
     else {
       // The directory may lie outside the baseline set (e.g. a touched nested
       // dir). Synthesize its scope using the current scan base.
@@ -348,7 +352,7 @@ export async function reconcileInstructionContext(
   for (const touchedPath of options.touchedPaths) {
     for (const dir of descendantDirsBetween(cwd, touchedPath)) {
       const base = scanDisplayBase(config, cwd)
-      const directory = relativeDisplay(base, dir) || '.'
+      const directory = escapeProjectDisplayPath(relativeDisplay(base, dir) || '.')
       for (const candidate of [...config.instructionFileCandidates, ...config.localInstructionFileCandidates]) {
         scopes.add(candidateScopeKey(directory, candidate))
       }
@@ -362,10 +366,13 @@ export async function reconcileInstructionContext(
   const seenAbsolutePaths = new Set<string>()
   const keptTrimmedByDir = new Map<string, Set<string>>()
   const registerKeptTrimmed = (directory: string, digest: string): boolean => {
-    let digests = keptTrimmedByDir.get(directory)
+    // The two user-global roots form one candidate group: identical trimmed
+    // content renders once, from the DSH home first.
+    const group = instructionCandidateGroup(directory)
+    let digests = keptTrimmedByDir.get(group)
     if (digests === undefined) {
       digests = new Set()
-      keptTrimmedByDir.set(directory, digests)
+      keptTrimmedByDir.set(group, digests)
     }
     if (digests.has(digest)) return true
     digests.add(digest)
@@ -422,7 +429,7 @@ export async function reconcileInstructionContext(
           else versions.set(candidateScope, prior)
         }
         for (const absolute of addedAbsolutePaths) seenAbsolutePaths.delete(absolute)
-        keptTrimmedByDir.delete(directory)
+        keptTrimmedByDir.delete(instructionCandidateGroup(directory))
         break
       }
       if (probe.kind === 'absent') {
@@ -437,13 +444,14 @@ export async function reconcileInstructionContext(
       if (seenAbsolutePaths.has(absolutePath)) continue
       seenAbsolutePaths.add(absolutePath)
       addedAbsolutePaths.push(absolutePath)
-      // user-global must use the same display path as the baseline loader
-      // (userGlobalDisplayPath -> dshHome/AGENTS.md); a relative path here
-      // would never match the baseline's path and every reconcile pass would
-      // emit a spurious replace for an unchanged file.
-      const displayPath = directory === USER_GLOBAL_DIRECTORY
-        ? config.dshHome + '/AGENTS.md'
-        : relativeDisplay(entry.displayBase, absolutePath) || candidateName
+      // A home layer must use the same display path as the baseline loader
+      // (globalDisplayPath -> home/AGENTS.md); a relative path here would never
+      // match the baseline's path and every reconcile pass would emit a
+      // spurious replace for an unchanged file. Project paths are escaped so a
+      // directory named like a global scope cannot collide with it.
+      const displayPath = isUserGlobalDirectory(directory)
+        ? globalDisplayPath(config, directory, candidateName)
+        : escapeProjectDisplayPath(relativeDisplay(entry.displayBase, absolutePath) || candidateName)
       const cached = versions.get(scope)
       if (
         cached !== undefined

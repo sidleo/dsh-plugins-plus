@@ -1,11 +1,12 @@
 /**
  * Four-layer instruction-file discovery with scanParents support.
  *
- * Scanning priority (highest → lowest):
- *   1. scanCwd       — session working directory
- *   2. scanProject   — project root (marker-bearing ancestor) to cwd chain
- *      scanParents   — every ancestor from cwd upward to filesystem root (mutually exclusive)
- *   3. scanGlobal    — user-global $DSH_HOME
+ * Layers are listed in rendering order, broadest → most specific, because the
+ * renderer drops entries from the front when the byte budget overflows:
+ *   1. scanGlobal    — the two user-global homes ($DSH_HOME, then $AGENTS_HOME)
+ *   2. scanProject   — project root (marker-bearing ancestor) down to cwd chain
+ *      scanParents   — every ancestor from filesystem root down to cwd (mutually exclusive)
+ *   3. scanCwd       — session working directory
  *
  * @module @sidleo3/agent-instructions-plus/discovery
  */
@@ -14,13 +15,14 @@ import { createHash } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import type { InstructionScanConfig } from './config.ts'
+import { escapeProjectDisplayPath } from './render.ts'
 
 /** A discovered instruction file. */
 export interface DiscoveredFile {
   absolutePath: string
   displayPath: string
   content: string
-  source: 'cwd' | 'project' | 'parents' | 'global'
+  source: 'cwd' | 'project' | 'parents' | 'global' | 'agents-global'
   rank: number
 }
 
@@ -199,9 +201,10 @@ export function discoverInstructionFiles(
     return dedupByDirectory(base.concat(local))
   }
 
-  // Layer 1: scanCwd (highest priority)
-  if (config.scanCwd) {
-    addFiles(scanDir(resolved, resolved), 'cwd')
+  // Layer 1: the two user-global homes (broadest)
+  if (config.scanGlobal) {
+    addFiles(scanGlobalDir(config.dshHome, maxSourceBytes), 'global')
+    addFiles(scanGlobalDir(config.agentsHome, maxSourceBytes), 'agents-global')
   }
 
   // Layer 2: scanProject or scanParents (mutually exclusive)
@@ -209,6 +212,7 @@ export function discoverInstructionFiles(
     const projectRoot = findProjectRoot(resolved, config.projectRootMarkers)
     const chain = ancestorChain(projectRoot, resolved)
     for (const dir of chain) {
+      if (config.scanCwd && dir === resolved) continue
       addFiles(scanDir(dir, projectRoot), 'project')
     }
   } else if (config.scanParents) {
@@ -216,32 +220,32 @@ export function discoverInstructionFiles(
     // Use filesystem root as display base so paths are absolute
     const root = chain.length > 0 ? chain[0] : '/'
     for (const dir of chain) {
+      if (config.scanCwd && dir === resolved) continue
       addFiles(scanDir(dir, root), 'parents')
     }
   }
 
-  // Layer 3: scanGlobal (lowest priority)
-  if (config.scanGlobal) {
-    const home = config.dshHome.replace(/^~/, process.env.HOME ?? '~')
-    const homeDir = resolve(home)
-    const globalFile = join(homeDir, 'AGENTS.md')
-    if (fileExists(globalFile)) {
-      const content = readFileBounded(globalFile, maxSourceBytes)
-      if (content !== undefined && !seen.has(globalFile)) {
-        seen.add(globalFile)
-        files.push({
-          absolutePath: globalFile,
-          displayPath: `${config.dshHome}/AGENTS.md`,
-          content,
-          source: 'global',
-          rank,
-        })
-        rank++
-      }
-    }
+  // Layer 3: scanCwd (most specific)
+  if (config.scanCwd) {
+    addFiles(scanDir(resolved, resolved), 'cwd')
   }
 
   return files
+}
+
+/**
+ * Read the fixed `AGENTS.md` of one user-global home.
+ * @param homeConfig - configured home, possibly `~/...`.
+ * @param maxSourceBytes - per-file byte cap.
+ * @returns the loaded file, or an empty list when absent/unreadable.
+ */
+function scanGlobalDir(homeConfig: string, maxSourceBytes: number): DiscoveredFile[] {
+  const home = homeConfig.replace(/^~/, process.env.HOME ?? '~')
+  const absolutePath = join(resolve(home), 'AGENTS.md')
+  if (!fileExists(absolutePath)) return []
+  const content = readFileBounded(absolutePath, maxSourceBytes)
+  if (content === undefined) return []
+  return [{ absolutePath, displayPath: `${homeConfig}/AGENTS.md`, content, source: 'global', rank: 0 }]
 }
 
 /**
@@ -264,24 +268,27 @@ export function previewRoots(
     rank++
   }
 
-  if (config.scanCwd) {
-    addDir(resolved, 'cwd')
+  // Broadest first, matching the injection renderer's order.
+  if (config.scanGlobal) {
+    addDir(resolve(config.dshHome.replace(/^~/, process.env.HOME ?? '~')), 'global')
+    addDir(resolve(config.agentsHome.replace(/^~/, process.env.HOME ?? '~')), 'agents-global')
   }
 
   if (config.scanProject) {
     const projectRoot = findProjectRoot(resolved, config.projectRootMarkers)
     for (const dir of ancestorChain(projectRoot, resolved)) {
+      if (config.scanCwd && dir === resolved) continue
       addDir(dir, 'project')
     }
   } else if (config.scanParents) {
     for (const dir of allAncestors(resolved)) {
+      if (config.scanCwd && dir === resolved) continue
       addDir(dir, 'parents')
     }
   }
 
-  if (config.scanGlobal) {
-    const home = config.dshHome.replace(/^~/, process.env.HOME ?? '~')
-    addDir(resolve(home), 'global')
+  if (config.scanCwd) {
+    addDir(resolved, 'cwd')
   }
 
   return roots
@@ -296,20 +303,25 @@ export interface ScanDirectory {
   dir: string
   /**
    * Logical scope directory used to key per-candidate instruction state:
-   * `user-global` for the home layer, or the directory relative to that
-   * layer's display base (`.` for the base itself).
+   * `user-global` / `agents-global` for the two home layers, or the directory
+   * relative to that layer's display base (`.` for the base itself).
    */
   scope: string
   /** Base used to compute relative instruction display paths. */
   displayBase: string
   /** Scanning layer that selected the directory. */
-  source: 'cwd' | 'project' | 'parents' | 'global'
+  source: 'cwd' | 'project' | 'parents' | 'global' | 'agents-global'
   rank: number
 }
 
 /**
  * Enumerate the scan directories the current configuration selects for a cwd,
- * ordered from highest priority to lowest and deduplicated by absolute path.
+ * ordered broadest → most specific and deduplicated by absolute path.
+ *
+ * The order is the rendering contract: `renderInstructionContext` drops files
+ * from the front when the byte budget overflows, so the most specific file must
+ * come last.
+ *
  * This is the injection pipeline's counterpart of {@link previewRoots}:
  * discovery reads files for the GUI/RPC, scan directories drive the
  * per-candidate scope model used by reconciliation.
@@ -323,9 +335,38 @@ export function scanDirectories(config: InstructionScanConfig, cwd: string): Sca
   const addDir = (dir: string, source: ScanDirectory['source'], displayBase: string): void => {
     if (seen.has(dir)) return
     seen.add(dir)
-    const scope = source === 'global' ? 'user-global' : relative(displayBase, dir) || '.'
+    const scope = source === 'global'
+      ? 'user-global'
+      : source === 'agents-global'
+        ? 'agents-global'
+        : escapeProjectDisplayPath(relative(displayBase, dir) || '.')
     dirs.push({ dir, scope, displayBase, source, rank })
     rank++
+  }
+
+  // Broadest first: the two home roots, then the project chain, then the cwd.
+  if (config.scanGlobal) {
+    const dshHome = resolve(config.dshHome.replace(/^~/, process.env.HOME ?? '~'))
+    addDir(dshHome, 'global', dshHome)
+    const agentsHome = resolve(config.agentsHome.replace(/^~/, process.env.HOME ?? '~'))
+    addDir(agentsHome, 'agents-global', agentsHome)
+  }
+
+  if (config.scanProject) {
+    const projectRoot = findProjectRoot(resolved, config.projectRootMarkers)
+    for (const dir of ancestorChain(projectRoot, resolved)) {
+      // The cwd layer is added last so it keeps its own source tag; when that
+      // layer is off the chain's cwd entry stays and is scanned as a project dir.
+      if (config.scanCwd && dir === resolved) continue
+      addDir(dir, 'project', projectRoot)
+    }
+  } else if (config.scanParents) {
+    const chain = allAncestors(resolved)
+    const root = chain.length > 0 ? chain[0] : '/'
+    for (const dir of chain) {
+      if (config.scanCwd && dir === resolved) continue
+      addDir(dir, 'parents', root)
+    }
   }
 
   if (config.scanCwd) {
@@ -335,24 +376,6 @@ export function scanDirectories(config: InstructionScanConfig, cwd: string): Sca
       ? findProjectRoot(resolved, config.projectRootMarkers)
       : config.scanParents ? '/' : resolved
     addDir(resolved, 'cwd', base)
-  }
-
-  if (config.scanProject) {
-    const projectRoot = findProjectRoot(resolved, config.projectRootMarkers)
-    for (const dir of ancestorChain(projectRoot, resolved)) {
-      addDir(dir, 'project', projectRoot)
-    }
-  } else if (config.scanParents) {
-    const chain = allAncestors(resolved)
-    const root = chain.length > 0 ? chain[0] : '/'
-    for (const dir of chain) {
-      addDir(dir, 'parents', root)
-    }
-  }
-
-  if (config.scanGlobal) {
-    const home = resolve(config.dshHome.replace(/^~/, process.env.HOME ?? '~'))
-    addDir(home, 'global', home)
   }
 
   return dirs

@@ -60,6 +60,7 @@ Writes go through DSH's own pipeline (`ctx.configForms` → settings → config 
 | Scope | every preset | only the presets you select (global selection may mean "all") |
 | Upward scan | stops at the project root (`.git`) | `scanProject` or `scanParents` (up to `/`), mutually exclusive |
 | cwd / global layer | fixed | independent switches |
+| Global instruction sources | `~/.dsh/AGENTS.md` (two homes since 0.3) | two homes (`dshHome` / `agentsHome`) with an editable candidate list shared by every layer |
 | Skill parent directories | fixed | add, edit, remove, reorder |
 | Configuration | a JSON file per plugin | DSH Settings (profile patch) |
 
@@ -86,13 +87,14 @@ On the next start the engine performs these steps once, recording the import as 
 
 | DSH version | Status |
 |---|---|
+| `0.3.0-rc.1` | ✅ verified: install gate (DSH's own `evaluatePluginCompatibility`), bundle load, settings namespace live, takeover write + release on a real `0.3.0-rc.1` runtime, `presets[].broken` empty |
+| `0.2.0-rc.2` – `0.2.2-rc.5` | ✅ typechecked against `0.2.0-rc.2`; install gate passes |
 | `0.2.0-rc.1` | ✅ verified: install gate, bundle load, real-link E2E (install → takeover → release → cleanup), client module graph |
-| `0.2.0` (stable, not yet released) | ✅ covered by the declared peer ranges |
-| `0.1.7-alpha.2` – `0.1.7-rc.2` | ✅ covered by the declared peer ranges; not re-verified in the 0.2.0 iteration |
+| `0.1.7-alpha.2` – `0.1.7-rc.2` | ✅ covered by the declared peer ranges; not re-verified in the 0.3.0 iteration |
 
 The design target is the plugin API DSH grew in the `0.1.7` line — `settings.section`, `plugins.bundle.config`, `plugins.row.config`, `ctx.configForms`, `ctx.configEditor`, `agentPresets.compositionInventory`.
 
-DSH enforces a hard compatibility gate on `peerDependencies` whose names start with `@deepseek-ai/dsh`: a range that does not satisfy the running version makes the installer **refuse** the plugin, and makes DSH **skip the whole bundle** at load time (every row, the settings section and the read-only routes disappear — the symptom is "the plugin vanished after a DSH upgrade"). The declared ranges therefore always span every supported release line. Note `^0.2.0` does **not** match `0.2.0-rc.1`, because a prerelease sorts below its release.
+DSH enforces a hard compatibility gate on `peerDependencies` whose names start with `@deepseek-ai/dsh`: a range that does not satisfy the running version makes the installer **refuse** the plugin, and makes DSH **skip the whole bundle** at load time (every row, the settings section and the read-only routes disappear — the symptom is "the plugin vanished after a DSH upgrade"). The declared ranges therefore always span every supported release line. Note `^0.2.0` does **not** match `0.2.0-rc.1`, because a prerelease sorts below its release; the same reason is why `0.3.0-rc.1` needed its own range entry. One type-level break came with `0.3.0`: `ToolExecution.parent` is now `{ token, host }` instead of the parent token itself, so the injection pipeline resolves it through `parentToken()` and keeps working on both lines.
 
 Everything version-sensitive is kept in `src/core/` (`composition.ts`, `takeover.ts`, `hmr.ts`, `rpc.ts`) so a future DSH change has one obvious place to look.
 

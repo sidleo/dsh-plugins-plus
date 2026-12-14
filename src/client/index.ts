@@ -600,6 +600,13 @@ function ComponentParams(props) {
           disabled,
           onChange: event => set({ dshHome: event.target.value }),
         })),
+      h(Field, { label: '共享全局指令来源目录（agentsHome）' },
+        h('input', {
+          className: 'dppInput',
+          value: value.agentsHome || '',
+          disabled,
+          onChange: event => set({ agentsHome: event.target.value }),
+        })),
       h(Field, { label: '单次注入字节预算（maxBytes）' },
         h('input', {
           className: 'dppInput',

@@ -25,6 +25,7 @@ export type InstructionScanConfig = Pick<
   | 'localInstructionFileCandidates'
   | 'projectRootMarkers'
   | 'dshHome'
+  | 'agentsHome'
   | 'maxBytes'
   | 'maxSourceBytes'
 >
@@ -39,6 +40,7 @@ export const DEFAULT_CONFIG: InstructionScanConfig = {
   localInstructionFileCandidates: ['AGENTS.local.md', 'CLAUDE.local.md'],
   projectRootMarkers: ['.git'],
   dshHome: '~/.dsh',
+  agentsHome: '~/.agents',
   maxBytes: 65536,
   maxSourceBytes: 1048576,
 }
@@ -73,6 +75,10 @@ export function normalizeConfig(input: unknown): InstructionScanConfig {
       typeof source.dshHome === 'string' && source.dshHome.trim().length > 0
         ? source.dshHome.trim()
         : DEFAULT_CONFIG.dshHome,
+    agentsHome:
+      typeof source.agentsHome === 'string' && source.agentsHome.trim().length > 0
+        ? source.agentsHome.trim()
+        : DEFAULT_CONFIG.agentsHome,
     maxBytes:
       typeof source.maxBytes === 'number' && Number.isFinite(source.maxBytes)
         ? source.maxBytes

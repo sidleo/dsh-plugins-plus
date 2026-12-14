@@ -41,6 +41,7 @@ const LEGACY_FIELDS = [
   'localInstructionFileCandidates',
   'projectRootMarkers',
   'dshHome',
+  'agentsHome',
   'maxBytes',
   'maxSourceBytes',
   'parentDirs',

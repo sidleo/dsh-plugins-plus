@@ -843,6 +843,100 @@ check('every built import is a declared dependency', () => {
   )
 })
 
+// ── First-party semantics ────────────────────────────────────────────
+
+console.log('\nfirst-party semantics')
+
+const aiPreset = await import('../lib/agent-instructions-preset.js')
+const skillPreset = await import('../lib/skill-filesystem-preset.js')
+
+/** Minimal instruction-scan settings for the order check. */
+const scanConfig = {
+  scanCwd: true,
+  scanProject: true,
+  scanParents: false,
+  scanGlobal: true,
+  instructionFileCandidates: ['AGENTS.md', 'CLAUDE.md'],
+  localInstructionFileCandidates: ['AGENTS.local.md'],
+  projectRootMarkers: ['.git'],
+  dshHome: '~/.dsh',
+  agentsHome: '~/.agents',
+  maxBytes: 65536,
+  maxSourceBytes: 1048576,
+}
+
+check('instruction layers are ordered broadest → most specific', () => {
+  const dirs = aiPreset.scanDirectories(scanConfig, '/tmp/dsh-plugins-plus-smoke-workspace')
+  assert.equal(dirs[0]?.scope, 'user-global', 'the DSH home must render first')
+  assert.equal(dirs[1]?.scope, 'agents-global', 'the agents home renders second')
+  assert.equal(dirs.at(-1)?.source, 'cwd', 'the cwd must render last so a budget cut keeps it')
+})
+
+await checkAsync('global homes honor the configurable candidate list', async () => {
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsh-plus-home-'))
+  const agentsHome = mkdtempSync(join(tmpdir(), 'dsh-plus-agents-'))
+  writeFileSync(join(dshHome, 'AGENTS.md'), 'DSH HOME AGENTS')
+  writeFileSync(join(dshHome, 'CLAUDE.md'), 'DSH HOME CLAUDE')
+  writeFileSync(join(agentsHome, 'AGENTS.md'), 'AGENTS HOME AGENTS')
+  const loaded = await aiPreset.loadBaselineInstructionSet({
+    ...scanConfig,
+    scanCwd: false,
+    scanProject: false,
+    scanParents: false,
+    dshHome,
+    agentsHome,
+  }, dshHome)
+  assert.ok(loaded !== undefined, 'the global layers must load something')
+  for (const content of ['DSH HOME AGENTS', 'DSH HOME CLAUDE', 'AGENTS HOME AGENTS']) {
+    assert.ok(loaded.rendered.text.includes(content), `the baseline must include ${content}`)
+  }
+  const scopes = loaded.included.map(file => file.scope)
+  assert.deepEqual(scopes, ['user-global', 'user-global', 'agents-global'])
+  assert.ok(loaded.rendered.text.includes(`${dshHome}/CLAUDE.md`), 'a global candidate keeps its own display name')
+})
+
+await checkAsync('skill roots keep project rank below the runtime registry rank', async () => {
+  const roots = await skillPreset.computeRoots(
+    { scanCwd: true, scanProject: true, scanParents: false, scanGlobal: true, parentDirs: [{ name: '.dsh' }, { name: '.agents' }] },
+    '/tmp/dsh-plugins-plus-smoke-proj/sub',
+    {
+      fs: {
+        async resolve(path) { return path },
+        async stat(path) { return path === '/tmp/dsh-plugins-plus-smoke-proj/.git' ? {} : undefined },
+        async readText() { return '' },
+        async listDir() { return [] },
+      },
+      home: () => '/tmp/dsh-plugins-plus-smoke-home',
+    },
+  )
+  const ranks = roots.map(root => root.rank)
+  assert.deepEqual(ranks, [100, 101, 200, 201, 400, 401])
+  const project = ranks.filter(rank => rank >= 200 && rank < 300)
+  assert.ok(project.every(rank => rank < 250), 'project skills must outrank dsh-skill RUNTIME_RANK 250')
+})
+
+await checkAsync('skill parsing keeps the body and rejects malformed frontmatter', async () => {
+  const files = {
+    '/skills/demo/SKILL.md': '---\nname: demo\ndescription: d\n---\n# Title\n\nintro\n\n---\n\nafter rule\n',
+    '/skills/hidden/SKILL.md': '---\nname: hidden\ndescription: d\ndisable-model-invocation: 1\n---\nbody',
+    '/skills/legacy/SKILL.md': '---\nname: legacy\ndescription: d\nmodelInvocable: false\n---\nbody',
+    '/skills/bad/SKILL.md': '---\nname: bad\ndescription: d\ndisable-model-invocation: maybe\n---\nbody',
+    '/skills/plain/README.md': 'name: plain\ndescription: no frontmatter delimiters\n',
+  }
+  const fs = {
+    async resolve(path) { return path },
+    async stat() { return {} },
+    async readText(path) { return files[path] },
+    async listDir() { return [] },
+  }
+  const demo = await skillPreset.decodeSkill(fs, '/skills/demo/SKILL.md')
+  assert.ok(demo?.content.includes('after rule'), 'a Markdown rule inside the body must not truncate it')
+  assert.equal((await skillPreset.decodeSkill(fs, '/skills/plain/README.md')), undefined, 'a file without frontmatter is not a skill')
+  assert.equal((await skillPreset.decodeSkill(fs, '/skills/hidden/SKILL.md'))?.modelInvocable, false, 'unquoted 1 disables the model surface')
+  assert.equal((await skillPreset.decodeSkill(fs, '/skills/legacy/SKILL.md')), undefined, 'a legacy camelCase key is rejected')
+  assert.equal((await skillPreset.decodeSkill(fs, '/skills/bad/SKILL.md')), undefined, 'a non-boolean invocation value is rejected')
+})
+
 // ── Report ───────────────────────────────────────────────────────────
 
 console.log('')

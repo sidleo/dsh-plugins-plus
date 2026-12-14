@@ -15,7 +15,15 @@ import type { FileSystem, FsInfo, FsTarget, FsVersion } from '@deepseek-ai/dsh-f
 import type { InstructionScanConfig } from './config.ts'
 import { trimmedInstructionDigest } from './digest.ts'
 import { scanDirectories } from './discovery.ts'
-import { renderWorkspaceInstructionSet, USER_GLOBAL_FILE, type RenderedWorkspaceContext } from './render.ts'
+import {
+  AGENTS_GLOBAL_DIRECTORY,
+  escapeProjectDisplayPath,
+  instructionCandidateGroup,
+  renderWorkspaceInstructionSet,
+  scopeForDisplayPath,
+  USER_GLOBAL_FILE,
+  type RenderedWorkspaceContext,
+} from './render.ts'
 
 /** An instruction candidate identified by absolute and display paths. */
 export interface InstructionFile {
@@ -26,6 +34,13 @@ export interface InstructionFile {
 /** An instruction file whose UTF-8 content was read successfully. */
 export interface LoadedInstructionFile extends InstructionFile {
   content: string
+  /**
+   * Logical scope directory this file belongs to (`user-global`,
+   * `agents-global`, `.`, or a project-relative directory). The loader knows
+   * it directly; consumers that only have a `displayPath` fall back to
+   * `scopeForDisplayPath`.
+   */
+  scope?: string
   /** Provider freshness token when the file was loaded through `ctx.fs`. */
   version?: FsVersion
 }
@@ -199,19 +214,20 @@ export function relativeDisplay(base: string, path: string): string {
 }
 
 /**
- * Drop later candidates whose trimmed content duplicates an earlier sibling in
- * the same directory. Different directories never collapse even when identical;
- * within one directory the earliest candidate in discovery order is kept.
+ * Drop later candidates whose trimmed content duplicates an earlier member of
+ * the same candidate group. The two user-global homes form one group (identical
+ * content renders once, from `~/.dsh` first); every project directory is its
+ * own group. The earliest candidate in rendering order is kept.
  */
 export function dedupInstructionFilesByDirectory(files: LoadedInstructionFile[]): LoadedInstructionFile[] {
-  const keptDigestsByDir = new Map<string, Set<string>>()
+  const keptDigestsByGroup = new Map<string, Set<string>>()
   const kept: LoadedInstructionFile[] = []
   for (const file of files) {
-    const dir = dirname(file.displayPath)
-    let digests = keptDigestsByDir.get(dir)
+    const group = instructionCandidateGroup(file.scope ?? scopeForDisplayPath(file.displayPath))
+    let digests = keptDigestsByGroup.get(group)
     if (digests === undefined) {
       digests = new Set()
-      keptDigestsByDir.set(dir, digests)
+      keptDigestsByGroup.set(group, digests)
     }
     const digest = trimmedInstructionDigest(file.content)
     if (digests.has(digest)) continue
@@ -270,6 +286,12 @@ export interface RenderedInstructionSet {
   observed: LoadedInstructionFile[]
   /** Candidates retained by content deduplication and byte budgeting. */
   included: LoadedInstructionFile[]
+  /**
+   * Candidates dropped by content deduplication only. Their content is
+   * represented by a winner in the same candidate group, so they stay eligible
+   * for promotion if that winner disappears.
+   */
+  deduped: LoadedInstructionFile[]
 }
 
 /** Display form for the user-global instruction file. */
@@ -279,8 +301,29 @@ export function userGlobalDisplayPath(dshHome: string): string {
 }
 
 /**
+ * Display form of one user-global instruction file, selected by scope.
+ * @param config - normalized plugin configuration.
+ * @param directory - `user-global` or `agents-global`.
+ * @param candidateName - file name inside that home (defaults to `AGENTS.md`).
+ * @returns the configured home path plus the file name.
+ */
+export function globalDisplayPath(
+  config: InstructionScanConfig,
+  directory: string,
+  candidateName: string = USER_GLOBAL_FILE,
+): string {
+  return directory === AGENTS_GLOBAL_DIRECTORY
+    ? `${config.agentsHome}/${candidateName}`
+    : `${config.dshHome}/${candidateName}`
+}
+
+/**
  * Discover, read, and render the baseline instruction chain across the
- * configured four layers, in scan priority order (highest first).
+ * configured four layers, in rendering order (broadest first).
+ *
+ * The selectable candidate names apply to every layer, including the two
+ * user-global homes.
+ *
  * @param config - normalized plugin configuration.
  * @param cwd - absolute session working directory.
  * @param fileSystem - optional provider used instead of host filesystem reads.
@@ -298,6 +341,10 @@ export async function loadBaselineInstructionSet(
   const loaded: LoadedInstructionFile[] = []
   const seen = new Set<string>()
   for (const dir of scanDirectories(config, cwd)) {
+    const isGlobalLayer = dir.source === 'global' || dir.source === 'agents-global'
+    const directory = isGlobalLayer
+      ? dir.source === 'agents-global' ? AGENTS_GLOBAL_DIRECTORY : 'user-global'
+      : dir.scope
     const candidates = [...config.instructionFileCandidates, ...config.localInstructionFileCandidates]
     for (const candidate of candidates) {
       const absolutePath = join(dir.dir, candidate)
@@ -314,28 +361,30 @@ export async function loadBaselineInstructionSet(
       seen.add(absolutePath)
       loaded.push({
         absolutePath,
-        displayPath: dir.source === 'global'
-          ? userGlobalDisplayPath(config.dshHome)
-          : relative(dir.displayBase, absolutePath) || candidate,
+        displayPath: isGlobalLayer
+          ? globalDisplayPath(config, directory, candidate)
+          : escapeProjectDisplayPath(relative(dir.displayBase, absolutePath) || candidate),
+        scope: directory,
         content,
         ...probe.version === undefined ? {} : { version: probe.version },
       })
     }
   }
-  const deduped = dedupInstructionFilesByDirectory(loaded)
-  if (deduped.length === 0) {
+  const retained = dedupInstructionFilesByDirectory(loaded)
+  const deduped = loaded.filter(file => !retained.includes(file))
+  if (retained.length === 0) {
     if (options.replacePreviousBaseline !== true) return undefined
     const { rendered, included } = renderWorkspaceInstructionSet([], {
       maxBytes: config.maxBytes,
       replacePreviousBaseline: true,
     })
-    return { rendered, observed: [], included }
+    return { rendered, observed: [], included, deduped }
   }
-  const { rendered, included } = renderWorkspaceInstructionSet(deduped, {
+  const { rendered, included } = renderWorkspaceInstructionSet(retained, {
     maxBytes: config.maxBytes,
     ...options.replacePreviousBaseline === undefined
       ? {}
       : { replacePreviousBaseline: options.replacePreviousBaseline },
   })
-  return { rendered, observed: loaded, included }
+  return { rendered, observed: loaded, included, deduped }
 }

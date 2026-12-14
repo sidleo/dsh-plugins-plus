@@ -36,7 +36,13 @@ import {
   type InstructionVersionCache,
   type AgentInstructionSource,
 } from './state.ts'
-import type { AgentInstructionChange } from './render.ts'
+import { trimmedInstructionDigest } from './digest.ts'
+import {
+  instructionCandidateGroup,
+  scopeForDisplayPath,
+  scopeKeyForFile,
+  type AgentInstructionChange,
+} from './render.ts'
 
 export const name = 'agent-instructions-plus'
 
@@ -113,6 +119,20 @@ function filePathFromExecution(exec: ToolExecution): string | undefined {
 }
 
 /**
+ * Token of the enclosing execution, or undefined for a root call.
+ *
+ * DSH 0.2 carries that token directly on `parent`; 0.3 wraps it as
+ * `{ token, host }` so a nested call inherits the target of the call that
+ * started it. Both shapes are accepted because the peer range still spans the
+ * 0.2 line (see AGENTS.md pitfall 18).
+ */
+function parentToken(parent: ToolExecution['parent']): ToolExecutionToken | undefined {
+  if (parent === undefined) return undefined
+  if (typeof parent === 'symbol') return parent
+  return (parent as { readonly token?: ToolExecutionToken }).token
+}
+
+/**
  * Baseline identity: any change in the effective config or the scanned
  * directory set invalidates a resumed baseline.
  */
@@ -173,7 +193,6 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     }
     const fs = ctx.get('fs')
     if (fs === undefined) return undefined
-    if (touchedPaths.length === 0 && pending.length > 0) return pending[0]
     const content: UserMessage['content'][number][] = []
     const changes: AgentInstructionChange[] = []
     let desiredBaseline = false
@@ -181,10 +200,14 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     /* v8 ignore next -- normal agents carry an absolute session cwd. */
     const cwd = agent.session.header.cwd ?? process.cwd()
     const identity = baselineIdentity(cfg, cwd)
+    const prepared = baselinePreparations.get(agent.session)
+    // Reuse a queued projection only while it describes the same baseline
+    // semantics; a settings edit (file names, scan layers, budgets) must
+    // recompose instead of replaying the old message.
+    if (touchedPaths.length === 0 && pending.length > 0 && prepared?.identity === identity) return pending[0]
     const visibleBaseline = visibleBaselineSource(agent, authorityMessages)
     const baselinePresent = visibleBaseline !== undefined
     const keepVisibleBaseline = visibleBaseline?.baselineIdentity === identity
-    const prepared = baselinePreparations.get(agent.session)
     let excludedBaselineScopes = keepVisibleBaseline && prepared?.identity === identity
       ? prepared.excludedScopes
       : undefined
@@ -199,6 +222,21 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
       const observedBaseline = baselineInstructionState(instructions?.observed ?? [])
       const excludedScopes = new Set(observedBaseline.changes.keys())
       for (const scope of baseline.changes.keys()) excludedScopes.delete(scope)
+      // A duplicate whose content is represented by a winner stays eligible for
+      // promotion: once the winner disappears, the duplicate becomes visible.
+      const includedDigestsByGroup = new Map<string, Set<string>>()
+      for (const file of instructions?.included ?? []) {
+        const group = instructionCandidateGroup(file.scope ?? scopeForDisplayPath(file.displayPath))
+        const digests = includedDigestsByGroup.get(group) ?? new Set<string>()
+        digests.add(trimmedInstructionDigest(file.content))
+        includedDigestsByGroup.set(group, digests)
+      }
+      for (const file of instructions?.deduped ?? []) {
+        const group = instructionCandidateGroup(file.scope ?? scopeForDisplayPath(file.displayPath))
+        if (includedDigestsByGroup.get(group)?.has(trimmedInstructionDigest(file.content))) {
+          excludedScopes.delete(scopeKeyForFile(file))
+        }
+      }
       excludedBaselineScopes = excludedScopes
       nextPreparation = { identity, excludedScopes }
       let versionStates = instructionVersions.get(agent.session)
@@ -415,10 +453,11 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
       const ownPath = filePathFromExecution(exec)
       if (ownPath !== undefined) touches.push({ agent: exec.agent, path: ownPath })
     }
-    if (exec.parent !== undefined) {
+    const parent = parentToken(exec.parent)
+    if (parent !== undefined) {
       if (touches.length > 0) {
-        const parentTouches = executionTouches.get(exec.parent)
-        if (parentTouches === undefined) executionTouches.set(exec.parent, touches)
+        const parentTouches = executionTouches.get(parent)
+        if (parentTouches === undefined) executionTouches.set(parent, touches)
         else parentTouches.push(...touches)
       }
       return
@@ -427,5 +466,5 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
   })
 }
 
-/** Re-export the helper used by the host entry to display scan roots. */
-export { scanDisplayBase, userGlobalDisplayPath }
+/** Re-export the helpers used by the host entry and by `pnpm smoke`. */
+export { loadBaselineInstructionSet, scanDirectories, scanDisplayBase, userGlobalDisplayPath }

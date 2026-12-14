@@ -91,3 +91,6 @@ export function apply(ctx: Context, config: Partial<SkillScanConfig> = {}): void
 
   void unregister
 }
+
+/** Discovery primitives re-exported for `pnpm smoke` regression checks. */
+export { computeRoots, decodeSkill } from './provider.ts'

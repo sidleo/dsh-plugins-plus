@@ -63,6 +63,7 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 | 生效范围 | 所有预设 | 只在勾选的预设里（可全局=全部） |
 | 向上扫描 | 只到项目根（`.git`） | `scanProject` 或 `scanParents`（一路到 `/`）二选一 |
 | cwd / 全局层 | 固定 | 独立开关 |
+| 全局指令源 | `~/.dsh/AGENTS.md`（0.3 起两个 home） | 两个 home（`dshHome` / `agentsHome`）+ 可编辑文件名，所有层共用一份候选列表 |
 | 技能上级目录 | 固定 | 可增删改 + 排序 |
 | 配置位置 | 各自 JSON 文件 | DSH 设置（profile patch） |
 
@@ -89,13 +90,14 @@ dsh plugin --profile <profile> remove @sidleo3/skill-filesystem-plus
 
 | DSH 版本 | 状态 |
 |---|---|
+| `0.3.0-rc.1` | ✅ 已实测：安装闸门（DSH 自己的 `evaluatePluginCompatibility`）、bundle 加载、设置命名空间在线、真实 `0.3.0-rc.1` 上的接管写盘与释放、`presets[].broken` 为空 |
+| `0.2.0-rc.2` – `0.2.2-rc.5` | ✅ 已按 `0.2.0-rc.2` 类型校验；安装闸门通过 |
 | `0.2.0-rc.1` | ✅ 已实测：安装闸门、bundle 加载、真实链路 E2E（安装 → 接管 → 释放 → 清理）、客户端模块图 |
-| `0.2.0`（稳定版，尚未发布） | ✅ 已声明的 peer 范围覆盖 |
-| `0.1.7-alpha.2` – `0.1.7-rc.2` | ✅ 已声明的 peer 范围覆盖；本次 0.2.0 迭代未复测 |
+| `0.1.7-alpha.2` – `0.1.7-rc.2` | ✅ 已声明的 peer 范围覆盖；本次 0.3.0 迭代未复测 |
 
 设计目标是 DSH 在 `0.1.7` 线上长出来的插件 API：`settings.section`、`plugins.bundle.config`、`plugins.row.config`、`ctx.configForms`、`ctx.configEditor`、`agentPresets.compositionInventory`。
 
-DSH 对名字以 `@deepseek-ai/dsh` 开头的 `peerDependencies` 有硬性兼容闸门：范围不满足运行版本时，安装器会**直接拒绝**，且加载时 DSH 会**跳过整个 bundle**（所有行、设置分区、只读路由一起消失——现象就是"DSH 升级后插件凭空不见了"）。所以声明的范围必须覆盖所有受支持的发行线。注意 `^0.2.0` **不匹配** `0.2.0-rc.1`，因为预发布版排序低于正式版。
+DSH 对名字以 `@deepseek-ai/dsh` 开头的 `peerDependencies` 有硬性兼容闸门：范围不满足运行版本时，安装器会**直接拒绝**，且加载时 DSH 会**跳过整个 bundle**（所有行、设置分区、只读路由一起消失——现象就是"DSH 升级后插件凭空不见了"）。所以声明的范围必须覆盖所有受支持的发行线。注意 `^0.2.0` **不匹配** `0.2.0-rc.1`，因为预发布版排序低于正式版；`0.3.0-rc.1` 需要单独写进范围也是同一个原因。0.3.0 带来一处类型变化：`ToolExecution.parent` 由父 token 本身改成 `{ token, host }`，注入管线通过 `parentToken()` 兼容两条线。
 
 用到的 DSH 能力与版本敏感点集中在 `src/core/`（`composition.ts`、`takeover.ts`、`hmr.ts`、`rpc.ts`），DSH 再次改动时优先看这几个文件。
 
