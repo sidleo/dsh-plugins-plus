@@ -29,6 +29,16 @@ export interface RelaunchScriptInput {
   readonly resultFile: string
 }
 
+/** Quote one value for the zsh script without allowing expansion. */
+function shellQuote(value: string): string {
+  return `'${String(value).replace(/'/g, "'\\''")}'`
+}
+
+/** Quote one value as an AppleScript string literal. */
+function appleScriptQuote(value: string): string {
+  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+}
+
 /**
  * @param input - app, port, log and result file paths
  * @returns zsh script source
@@ -41,22 +51,22 @@ export function buildRelaunchScript({
   resultFile,
 }: RelaunchScriptInput): string {
   const appBin = `${appBundle}/Contents/MacOS/${executableName}`
-  const quitCommand = `quit app "${executableName}"`
+  const quitCommand = `quit app ${appleScriptQuote(executableName)}`
   const lines = [
     '#!/bin/zsh',
     '# dsh-plugins-plus browser-cookie-plus 自动桥接：以带本机 DevTools 调试端口的方式重启 DSH。',
     '# 端口只监听 127.0.0.1；若最终失败，回退为正常启动 DSH，保证应用可用。',
-    `APP_BUNDLE=${JSON.stringify(appBundle)}`,
-    `APP_BIN=${JSON.stringify(appBin)}`,
-    `PORT="${port}"`,
-    `LOG=${JSON.stringify(logFile)}`,
-    `RESULT=${JSON.stringify(resultFile)}`,
+    `APP_BUNDLE=${shellQuote(appBundle)}`,
+    `APP_BIN=${shellQuote(appBin)}`,
+    `PORT=${shellQuote(String(port))}`,
+    `LOG=${shellQuote(logFile)}`,
+    `RESULT=${shellQuote(resultFile)}`,
     `MAX_ATTEMPTS=${RELAUNCH_MAX_ATTEMPTS}`,
     'mkdir -p "$(dirname "$LOG")" "$(dirname "$RESULT")" 2>/dev/null',
     'exec >>"$LOG" 2>&1',
     'stamp() { date \'+%F %T\'; }',
     'echo "==================== $(stamp) auto bridge (port $PORT) ===================="',
-    'bridge_up() { curl -s --max-time 2 "http://127.0.0.1:$PORT/json/version" >/dev/null 2>&1; }',
+    'bridge_up() { local v; v=$(curl -fsS --max-time 2 "http://127.0.0.1:$PORT/json/version" 2>/dev/null) || return 1; [[ "$v" == *"Electron/"* ]] || return 1; curl -fsS --max-time 2 "http://127.0.0.1:$PORT/json/list" 2>/dev/null | grep -q "dsh-app://" }',
     'write_result() { printf \'{"outcome":"%s","at":%s,"port":%s,"detail":"%s"}\\n\' "$1" "$(date +%s)" "$PORT" "${2:-}" > "$RESULT" 2>/dev/null || true; }',
     'port_in_use() { lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }',
     '# 只认主进程：命令行以 APP_BIN 开头、且不带 expose-internals（Host 子进程用同一二进制冒充）。',
@@ -93,7 +103,7 @@ export function buildRelaunchScript({
     '  for pid in $($fn); do kill -"$sig" "$pid" 2>/dev/null; done',
     '}',
     'quit_dsh() {',
-    '  osascript -e ' + JSON.stringify(quitCommand) + ' 2>/dev/null',
+    '  osascript -e ' + shellQuote(quitCommand) + ' 2>/dev/null',
     '  wait_gone main_pids 40 || kill_set main_pids TERM',
     '  wait_gone main_pids 10 || kill_set main_pids KILL',
     '  # Host 子进程也要退出：否则新实例启动时 profile 锁未释放',

@@ -26,7 +26,13 @@ import { homedir, platform } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { BROWSER_COOKIE_DEFAULTS, type BrowserCookieConfig } from '../../core/config.ts'
 import { pluginsPlusService } from '../../core/registry.ts'
-import { discoverBridge, injectToTarget, listWebviews, type WebviewTarget } from './cdp.ts'
+import {
+  deleteCookiesFromTarget,
+  discoverBridge,
+  injectToTarget,
+  listWebviews,
+  type WebviewTarget,
+} from './cdp.ts'
 import type { CdpCookie, CookieRecord, CookieSummary, BrowserCatalogEntry } from './cookie-source.ts'
 import { filterCookies, listBrowserCatalog, readCookies, summarize, toCdpCookie } from './cookie-source.ts'
 import { buildRelaunchScript } from './relaunch-shell.ts'
@@ -79,6 +85,22 @@ interface BrowserJar {
   error: string | null
 }
 
+function emptyJar(error: string | null = null): BrowserJar {
+  return {
+    loaded: false,
+    cookies: [],
+    cdpCookies: [],
+    summary: null,
+    loadedAt: 0,
+    durationMs: 0,
+    browser: null,
+    profile: null,
+    profileName: null,
+    filterKey: '',
+    error,
+  }
+}
+
 interface BrowserBridge {
   available: boolean
   port: number | null
@@ -122,11 +144,13 @@ interface Runtime {
   lastInject: LastInjectState
   autoBridge: AutoBridgeState
   parentInfo: any
-  injected: Map<string, { url: string; at: number }>
+  injected: Map<string, { url: string; at: number; partial?: boolean }>
   lastDiscoverAt: number
   jarBusy: Promise<BrowserJar> | null
+  jarBusyKey: string
+  jarSeq: number
+  jarAttemptAt: number
   injecting: boolean
-  cdpPortOverride?: number
 }
 
 function browserStateDir(): string {
@@ -163,19 +187,7 @@ export function apply(ctx: Context): void {
     settingsKey: '',
     settingsDir: browserStateDir(),
     catalog: { at: 0, browsers: [], error: null },
-    jar: {
-      loaded: false,
-      cookies: [],
-      cdpCookies: [],
-      summary: null,
-      loadedAt: 0,
-      durationMs: 0,
-      browser: null,
-      profile: null,
-      profileName: null,
-      filterKey: '',
-      error: null,
-    },
+    jar: emptyJar(),
     bridge: {
       available: false,
       port: null,
@@ -202,6 +214,9 @@ export function apply(ctx: Context): void {
     injected: new Map(),
     lastDiscoverAt: 0,
     jarBusy: null,
+    jarBusyKey: '',
+    jarSeq: 0,
+    jarAttemptAt: 0,
     injecting: false,
   }
 
@@ -218,15 +233,34 @@ export function apply(ctx: Context): void {
     return service?.browserConfig() ?? BROWSER_COOKIE_DEFAULTS
   }
 
+  /** Cookies already present in target partitions that must be revoked after a filter/source change. */
+  const staleInjections: { cookies: CdpCookie[]; targetIds: Set<string>; port: number | null }[] = []
+  let tickRunning = false
+
   /** Apply the cache-reset side effects when the settings actually changed. */
   function settingsChanged(previous: BrowserCookieConfig | null, next: BrowserCookieConfig): void {
     const autoBridgeOn = next.autoBridge === true
     runtime.autoBridge = { ...runtime.autoBridge, enabled: autoBridgeOn }
     if (previous === null) return
     if (JSON.stringify(previous) === JSON.stringify(next)) return
-    // Filter conditions or the port may have changed: let the jar re-read and
-    // the bridge be rediscovered on the next use.
-    runtime.jar.filterKey = ''
+    const filterChanged = filterKeyOf(previous) !== filterKeyOf(next)
+    if (filterChanged) {
+      const staleCookies = runtime.jar.loaded ? runtime.jar.cdpCookies.slice() : []
+      const targetIds = new Set(runtime.injected.keys())
+      if (staleCookies.length > 0 && targetIds.size > 0) {
+        staleInjections.push({ cookies: staleCookies, targetIds, port: runtime.bridge.port })
+      } else if (staleInjections.length === 0) {
+        runtime.injected.clear()
+      }
+      // Invalidate both the cached jar and any in-flight read for the old
+      // filter. An old promise finishing later must not repopulate runtime.jar.
+      runtime.jarSeq += 1
+      runtime.jar = emptyJar()
+      runtime.jarAttemptAt = 0
+      runtime.jarBusyKey = ''
+      runtime.lastInject = { at: 0, ok: null, count: 0, targets: [], error: null }
+    }
+    // The bridge target or connection settings may have changed: rediscover.
     runtime.bridge = {
       available: false,
       port: null,
@@ -242,7 +276,9 @@ export function apply(ctx: Context): void {
     if (!autoBridgeOn) {
       runtime.autoBridge = { ...runtime.autoBridge, action: 'skip', reason: 'disabled' }
     } else if (runtime.autoBridge.reason === 'disabled') {
-      runtime.autoBridge = { ...runtime.autoBridge, action: 'pending', reason: null }
+      // The startup self-check already ran (or was intentionally skipped) in
+      // this process. Enabling the option later applies on the next start.
+      runtime.autoBridge = { ...runtime.autoBridge, action: 'skip', reason: 'restart-required' }
     }
   }
 
@@ -339,12 +375,14 @@ export function apply(ctx: Context): void {
   async function ensureJar(force = false): Promise<BrowserJar> {
     const settings = ensureSettings()
     const filterKey = filterKeyOf(settings)
+    const lastAttempt = Math.max(runtime.jar.loadedAt, runtime.jarAttemptAt)
     const fresh =
-      runtime.jar.loaded &&
       runtime.jar.filterKey === filterKey &&
-      Date.now() - runtime.jar.loadedAt < Math.max(10, settings.refreshSeconds) * 1000
+      lastAttempt > 0 &&
+      Date.now() - lastAttempt < Math.max(10, settings.refreshSeconds) * 1000
+    if (runtime.jarBusy !== null && runtime.jarBusyKey === filterKey) return runtime.jarBusy
     if (!force && fresh) return runtime.jar
-    if (runtime.jarBusy !== null) return runtime.jarBusy
+    const seq = ++runtime.jarSeq
     const busy = (async (): Promise<BrowserJar> => {
       const started = Date.now()
       const previous = runtime.jar
@@ -356,6 +394,7 @@ export function apply(ctx: Context): void {
         }
         const payload = await readCookies({ browserId: source.browser, profileId: source.profile })
         const cookies = filterCookies(payload.cookies, settings)
+        if (seq !== runtime.jarSeq) return runtime.jar
         runtime.jar = {
           loaded: true,
           cookies,
@@ -369,17 +408,64 @@ export function apply(ctx: Context): void {
           filterKey,
           error: null,
         }
+        runtime.jarAttemptAt = Date.now()
       } catch (error) {
+        if (seq !== runtime.jarSeq) return runtime.jar
         const message = error instanceof Error ? error.message : String(error)
-        runtime.jar = { ...previous, error: message }
+        // Never reuse a jar from a different filter. For the same filter, keep
+        // the displayable cookie counts but mark the read failed; injection
+        // paths check `jar.error` and refuse to treat cached data as fresh.
+        runtime.jar =
+          previous.filterKey === filterKey && previous.loaded
+            ? { ...previous, error: message }
+            : emptyJar(message)
+        runtime.jarAttemptAt = Date.now()
       }
       return runtime.jar
     })()
     runtime.jarBusy = busy
+    runtime.jarBusyKey = filterKey
     try {
       return await busy
     } finally {
-      runtime.jarBusy = null
+      if (runtime.jarBusy === busy) {
+        runtime.jarBusy = null
+        runtime.jarBusyKey = ''
+      }
+    }
+  }
+
+  /**
+   * Best-effort revocation of cookies injected before a filter/source change.
+   * The old bridge port is retained because the settings change may already
+   * have invalidated the current bridge discovery state.
+   */
+  async function flushStaleInjection(): Promise<void> {
+    while (staleInjections.length > 0) {
+      const pending = staleInjections[0]
+      const port = pending.port ?? runtime.bridge.port
+      let webviews: WebviewTarget[] = []
+      if (port !== null) {
+        try {
+          webviews = await listWebviews(port)
+        } catch (error) {
+          log(`清理旧 Cookie 时读取标签失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      const byId = new Map(webviews.map(target => [target.id, target]))
+      for (const id of pending.targetIds) {
+        const target = byId.get(id)
+        if (target !== undefined) {
+          try {
+            const result = await deleteCookiesFromTarget({ target, cookies: pending.cookies })
+            if (result.failed > 0) log(`清理旧 Cookie：${result.failed} 条未能删除`)
+          } catch (error) {
+            log(`清理旧 Cookie 失败：${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+        runtime.injected.delete(id)
+      }
+      staleInjections.shift()
     }
   }
 
@@ -394,7 +480,6 @@ export function apply(ctx: Context): void {
   /** Discover the CDP bridge (reuse the known one and refresh targets when possible). */
   async function refreshBridge(force = false): Promise<BrowserBridge> {
     const settings = ensureSettings()
-    const override = Number.isInteger(runtime.cdpPortOverride) ? runtime.cdpPortOverride : 0
     // While unavailable, the UI polls status every few seconds: reuse the last
     // probe for 5s to avoid repeatedly scanning.
     if (
@@ -417,7 +502,7 @@ export function apply(ctx: Context): void {
       }
     }
     const discovered = await discoverBridge({
-      port: override || settings.cdpPort,
+      port: settings.cdpPort,
       userDataDir: expandHomePath(settings.userDataDir),
     })
     runtime.bridge = {
@@ -442,6 +527,7 @@ export function apply(ctx: Context): void {
   ): Promise<any[]> {
     const jar = runtime.jar
     const results: any[] = []
+    if (jar.cdpCookies.length === 0) return results
     for (const target of webviews) {
       const firstTime = !runtime.injected.has(target.id)
       const realUrl =
@@ -452,7 +538,14 @@ export function apply(ctx: Context): void {
       const reload = firstTime && settings.reloadAfterInject && realUrl
       const result = await injectToTarget({ target, cookies: jar.cdpCookies as any, reload })
       results.push(result)
-      if (result.ok) runtime.injected.set(target.id, { url: target.url, at: Date.now() })
+      if (result.ok && result.count > 0) {
+        runtime.injected.set(target.id, { url: target.url, at: Date.now() })
+      } else if (result.count > 0) {
+        // Some cookies reached the partition even though the batch reported
+        // failures. Keep the target tracked so a later filter change/unmount
+        // revokes them, and leave it fresh so the next tick retries.
+        runtime.injected.set(target.id, { url: target.url, at: Date.now(), partial: true })
+      }
     }
     return results
   }
@@ -472,10 +565,23 @@ export function apply(ctx: Context): void {
   /** Manual "sync and inject": force a cookie database read, then inject every existing webview. */
   async function syncAndInject(): Promise<{ ok: boolean; error?: string | null; targets: any[] }> {
     const settings = ensureSettings()
-    await ensureJar(true)
-    if (runtime.jar.error && runtime.jar.cdpCookies.length === 0) {
-      return { ok: false, error: runtime.jar.error, targets: [] }
+    const jar = await ensureJar(true)
+    const currentFilterKey = filterKeyOf(ensureSettings())
+    if (!jar.loaded || jar.error || jar.filterKey !== currentFilterKey || jar.cdpCookies.length === 0) {
+      const error = jar.error
+        || (jar.filterKey !== currentFilterKey
+          ? '共享设置已变化，请重试。'
+          : '没有可注入的 Cookie（请检查来源、共享范围或会话 Cookie 开关）。')
+      runtime.lastInject = {
+        at: Date.now(),
+        ok: false,
+        count: jar.cdpCookies.length,
+        targets: [],
+        error,
+      }
+      return { ok: false, error, targets: [] }
     }
+    if (staleInjections.length > 0) await flushStaleInjection()
     const bridge = await refreshBridge(runtime.bridge.available ? false : true)
     if (!bridge.available) {
       runtime.lastInject = {
@@ -506,8 +612,12 @@ export function apply(ctx: Context): void {
 
   /** Auto-injection loop: when the bridge is available, inject each new webview once. */
   async function tick(): Promise<void> {
+    if (tickRunning) return
+    tickRunning = true
+    try {
     const settings = ensureSettings()
     if (!settings.autoInject || runtime.injecting) return
+    if (staleInjections.length > 0) await flushStaleInjection()
     if (!runtime.bridge.available) {
       if (Date.now() - runtime.lastDiscoverAt < DISCOVER_RETRY_MS) return
       await refreshBridge(true)
@@ -525,16 +635,22 @@ export function apply(ctx: Context): void {
     runtime.bridge.checkedAt = Date.now()
     const alive = new Set(webviews.map(target => target.id))
     for (const id of [...runtime.injected.keys()]) if (!alive.has(id)) runtime.injected.delete(id)
-    const freshTargets = webviews.filter(target => !runtime.injected.has(target.id))
+    const freshTargets = webviews.filter(target => {
+      const injected = runtime.injected.get(target.id)
+      return injected === undefined || injected.partial === true
+    })
     if (freshTargets.length === 0) return
     const jar = await ensureJar(false)
-    if (!jar.loaded || jar.cdpCookies.length === 0) return
+    if (!jar.loaded || jar.error || jar.cdpCookies.length === 0) return
     runtime.injecting = true
     try {
       const results = await injectTargets(freshTargets, settings)
       summarizeInjectResults(results)
     } finally {
       runtime.injecting = false
+    }
+    } finally {
+      tickRunning = false
     }
   }
 
@@ -623,6 +739,15 @@ export function apply(ctx: Context): void {
     runtime.autoBridge.checked = true
     try {
       const settings = ensureSettings()
+      if (settings.autoBridge !== true) {
+        runtime.autoBridge = {
+          ...runtime.autoBridge,
+          enabled: false,
+          action: 'skip',
+          reason: 'disabled',
+        }
+        return
+      }
       const parent = await detectHostParent()
       const storedMarker = await readAutoBridgeMarker(runtime.settingsDir)
       // The relaunch shell writes a result file (ok/failed): when it is newer
@@ -844,37 +969,60 @@ export function apply(ctx: Context): void {
 
   // ── HTTP API (browser-half status page) ────────────────────────────────
 
-  interface HttpRequestLike {
-    url?: string
-    method?: string
-    on?: (event: string, listener: (...args: any[]) => void) => void
-  }
+  const MAX_ACTION_BODY_BYTES = 16 * 1024
 
-  interface HttpResponseLike {
-    writeHead(code: number, headers: Record<string, string>): unknown
-    end(body: string): unknown
-  }
-
-  function jsonResponse(res: HttpResponseLike, body: unknown, code = 200): void {
-    try {
-      res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify(body))
-    } catch {
-      // Response already closed.
+  class HttpError extends Error {
+    readonly status: number
+    constructor(status: number, message: string) {
+      super(message)
+      this.status = status
     }
   }
 
-  async function readJsonBody(req: HttpRequestLike): Promise<Record<string, any>> {
-    const chunks: Buffer[] = []
-    await new Promise<void>(resolve => {
-      if (typeof req.on !== 'function') return resolve()
-      req.on('data', (chunk: unknown) =>
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))),
-      )
-      req.on('end', resolve)
-      req.on('error', resolve)
+  function jsonResponse(body: unknown, code = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status: code,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      },
     })
-    const text = Buffer.concat(chunks).toString('utf8').trim()
+  }
+
+  async function readTextLimited(request: Request, maxBytes: number): Promise<string> {
+    const declared = Number(request.headers.get('content-length'))
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new HttpError(413, '请求体过大。')
+    }
+    if (request.body === null) return ''
+    const reader = request.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new HttpError(413, '请求体过大。')
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return new TextDecoder().decode(merged)
+  }
+
+  async function readJsonRequest(request: Request): Promise<Record<string, any>> {
+    const text = (await readTextLimited(request, MAX_ACTION_BODY_BYTES)).trim()
     if (!text) return {}
     try {
       const parsed = JSON.parse(text)
@@ -884,40 +1032,44 @@ export function apply(ctx: Context): void {
     }
   }
 
-  const handleState = async (req: HttpRequestLike, res: HttpResponseLike): Promise<void> => {
+  const handleState = async (request: Request): Promise<Response> => {
     try {
-      const url = new URL(req.url || '/', 'http://localhost')
+      const url = new URL(request.url || '/', 'http://localhost')
       const refresh = ['1', 'true', 'yes'].includes(String(url.searchParams.get('refresh') || ''))
-      jsonResponse(res, await getState({ refresh }))
+      return jsonResponse(await getState({ refresh }))
     } catch (error) {
-      jsonResponse(
-        res,
+      return jsonResponse(
         { ok: false, error: error instanceof Error ? error.message : String(error) },
         500,
       )
     }
   }
 
-  const handleAction = async (req: HttpRequestLike, res: HttpResponseLike): Promise<void> => {
+  const handleAction = async (request: Request): Promise<Response> => {
     try {
-      const body = await readJsonBody(req)
+      const body = await readJsonRequest(request)
       const action = String(body.action || '')
       if (action === 'sync') {
         const result = await syncAndInject()
-        jsonResponse(res, {
+        return jsonResponse({
           ok: result.ok,
           message: result.ok ? `已注入 ${runtime.jar.cdpCookies.length} 条 Cookie` : result.error,
           state: await getState({}),
         })
-        return
       }
       if (action === 'inject') {
         const settings = ensureSettings()
-        await ensureJar(false)
+        const jar = await ensureJar(false)
+        if (!jar.loaded || jar.error || jar.cdpCookies.length === 0) {
+          return jsonResponse({
+            ok: false,
+            error: jar.error || '没有可注入的 Cookie（请检查来源、共享范围或会话 Cookie 开关）。',
+            state: await getState({}),
+          })
+        }
         const bridge = await refreshBridge(runtime.bridge.available ? false : true)
         if (!bridge.available) {
-          jsonResponse(res, { ok: false, error: bridge.error, state: await getState({}) })
-          return
+          return jsonResponse({ ok: false, error: bridge.error, state: await getState({}) })
         }
         const webviews = await listWebviews(bridge.port as number)
         runtime.injecting = true
@@ -928,54 +1080,61 @@ export function apply(ctx: Context): void {
           runtime.injecting = false
         }
         const summary = summarizeInjectResults(results)
-        jsonResponse(res, {
+        return jsonResponse({
           ok: summary.ok,
-          message: summary.ok ? `已注入 ${results.length} 个标签` : summary.error,
+          message: summary.ok
+            ? `已注入 ${jar.cdpCookies.length} 条 Cookie → ${results.length} 个标签`
+            : summary.error,
           state: await getState({}),
         })
-        return
       }
       if (action === 'rescan') {
         runtime.catalog.at = 0
         runtime.lastDiscoverAt = 0
         runtime.bridge.checkedAt = 0
-        jsonResponse(res, { ok: true, message: '已重新扫描', state: await getState({ refresh: true }) })
-        return
+        return jsonResponse({ ok: true, message: '已重新扫描', state: await getState({ refresh: true }) })
       }
-      jsonResponse(res, { ok: false, error: `未知 action：${action || '(空)'}` }, 400)
+      return jsonResponse({ ok: false, error: `未知 action：${action || '(空)'}` }, 400)
     } catch (error) {
-      jsonResponse(
-        res,
+      return jsonResponse(
         { ok: false, error: error instanceof Error ? error.message : String(error) },
-        500,
+        error instanceof HttpError ? error.status : 500,
       )
     }
   }
 
-  ctx.inject(['webServer'], webCtx => {
-    const webServer = webCtx.get('webServer') as
+  ctx.inject(['connection'], connectionCtx => {
+    const connection = connectionCtx.get('connection') as
       | {
-          register(route: {
-            kind: string
-            path: string
-            handler: (req: any, res: any) => void | Promise<void>
-          }): () => void
+          fetch?: {
+            register(route: {
+              path: string
+              methods: string[]
+              requestBody: 'buffered'
+              fetch: (request: Request) => Promise<Response>
+            }): unknown
+          }
         }
       | undefined
-    if (!webServer || typeof webServer.register !== 'function') return
-    const registerRoutes = (): (() => void) => {
-      const disposers = [
-        webServer.register({ kind: 'exact', path: `${API_PREFIX}/state`, handler: handleState }),
-        webServer.register({ kind: 'exact', path: `${API_PREFIX}/action`, handler: handleAction }),
-      ]
-      log('HTTP API 已注册：/api/dsh-plugins-plus/browser/{state,action}')
-      return () => {
-        for (const dispose of disposers) dispose()
-      }
-    }
-    const effect = (webCtx as unknown as { effect?: (run: () => () => void) => unknown }).effect
-    if (typeof effect === 'function') effect.call(webCtx, registerRoutes)
-    else registerRoutes()
+    if (!connection?.fetch || typeof connection.fetch.register !== 'function') return
+    // Register inside Connection's authenticated `/api` fence instead of
+    // calling the bare webServer. DSH 0.4 enforces route auth centrally; older
+    // host-webserver builds do not, so a direct exact route there would be
+    // reachable without authentication. The Fetch handler is owner-scoped and
+    // follows this component row's lifecycle.
+    connection.fetch.register({
+      path: `${API_PREFIX}/state`,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: handleState,
+    })
+    connection.fetch.register({
+      path: `${API_PREFIX}/action`,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: handleAction,
+    })
+    log('HTTP API 已注册：/api/dsh-plugins-plus/browser/{state,action}')
   })
 
   // ── Agent tool `browser_plus` ─────────────────────────────────────────
@@ -1057,7 +1216,6 @@ export function apply(ctx: Context): void {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['status', 'sync', 'domains'], description: '要执行的动作' },
-          cdpPort: { type: 'number', description: '仅本次调用使用的 CDP 端口覆盖（调试用，通常省略）' },
         },
         required: ['action'],
       },
@@ -1065,43 +1223,36 @@ export function apply(ctx: Context): void {
       async execute(args: any): Promise<{ text: string }> {
         try {
           const action = String((args && args.action) || 'status')
-          const portOverride = Number(args && args.cdpPort)
-          runtime.cdpPortOverride =
-            Number.isInteger(portOverride) && portOverride > 0 ? portOverride : undefined
-          try {
-            if (action === 'sync') {
-              const result = await syncAndInject()
-              const state = await getState({})
-              const lines = [
-                result.ok
-                  ? `已同步并注入：${runtime.jar.cdpCookies.length} 条 Cookie → ${result.targets.length} 个标签`
-                  : `注入失败：${result.error}`,
-              ]
-              for (const item of result.targets) {
-                lines.push(
-                  `- ${item.ok ? '✓' : '✗'} ${item.url || item.id}${item.reloaded ? '（已刷新页面）' : ''}${item.ok ? '' : `：${item.error}`}`,
-                )
-              }
-              lines.push('', statusText(state))
-              return { text: lines.join('\n') }
+          if (action === 'sync') {
+            const result = await syncAndInject()
+            const state = await getState({})
+            const lines = [
+              result.ok
+                ? `已同步并注入：${runtime.jar.cdpCookies.length} 条 Cookie → ${result.targets.length} 个标签`
+                : `注入失败：${result.error}`,
+            ]
+            for (const item of result.targets) {
+              lines.push(
+                `- ${item.ok ? '✓' : '✗'} ${item.url || item.id}${item.reloaded ? '（已刷新页面）' : ''}${item.ok ? '' : `：${item.error}`}`,
+              )
             }
-            if (action === 'domains') {
-              await ensureJar(false)
-              if (!runtime.jar.loaded) {
-                return { text: `Cookie 尚未读取：${runtime.jar.error || '未知原因'}` }
-              }
-              const top = runtime.jar.summary ? runtime.jar.summary.topDomains : []
-              const lines = [
-                `同步范围内共 ${runtime.jar.summary?.count ?? 0} 条 Cookie / ${runtime.jar.summary?.domainCount ?? 0} 个域名，Top ${top.length}：`,
-              ]
-              for (const item of top) lines.push(`- ${item.domain}  ${item.count} 条`)
-              return { text: lines.join('\n') }
-            }
-            const state = await getState({ refresh: false })
-            return { text: statusText(state) }
-          } finally {
-            runtime.cdpPortOverride = undefined
+            lines.push('', statusText(state))
+            return { text: lines.join('\n') }
           }
+          if (action === 'domains') {
+            await ensureJar(false)
+            if (!runtime.jar.loaded) {
+              return { text: `Cookie 尚未读取：${runtime.jar.error || '未知原因'}` }
+            }
+            const top = runtime.jar.summary ? runtime.jar.summary.topDomains : []
+            const lines = [
+              `同步范围内共 ${runtime.jar.summary?.count ?? 0} 条 Cookie / ${runtime.jar.summary?.domainCount ?? 0} 个域名，Top ${top.length}：`,
+            ]
+            for (const item of top) lines.push(`- ${item.domain}  ${item.count} 条`)
+            return { text: lines.join('\n') }
+          }
+          const state = await getState({ refresh: false })
+          return { text: statusText(state) }
         } catch (error) {
           return {
             text: `browser_plus 执行失败：${error instanceof Error ? error.message : String(error)}`,
@@ -1134,6 +1285,19 @@ export function apply(ctx: Context): void {
     }
   })
 
+  // Disabling/reloading the component must stop sharing too: remove the
+  // cookies this row wrote into the in-memory browser partitions.
+  ctx.effect(() => () => {
+    if (staleInjections.length === 0 && runtime.jar.cdpCookies.length > 0 && runtime.injected.size > 0) {
+      staleInjections.push({
+        cookies: runtime.jar.cdpCookies.slice(),
+        targetIds: new Set(runtime.injected.keys()),
+        port: runtime.bridge.port,
+      })
+    }
+    return flushStaleInjection()
+  })
+
   // Startup self-check: relaunch with a debugging port when the desktop app
   // started without one, so normal startup needs no manual steps.
   ctx.effect(() => {
@@ -1149,4 +1313,4 @@ export function apply(ctx: Context): void {
 export { filterCookies, summarize, toCdpCookie } from './cookie-source.ts'
 export { planAutoBridge, parseHostParentCommand } from './auto-bridge.ts'
 export { buildRelaunchScript } from './relaunch-shell.ts'
-export { injectToTarget } from './cdp.ts'
+export { deleteCookiesFromTarget, injectToTarget } from './cdp.ts'

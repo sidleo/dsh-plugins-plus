@@ -27,6 +27,8 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 
 装完**重启 DSH**。安装本身零改动：六个行里只有核心行默认开启，五个组件行默认 `disabled: true`。
 
+> 桌面 App 的 `desktop` profile 由 Electron 独占管理：用其他 `dsh` CLI 执行 `dsh plugin --profile desktop …` 会被拒绝。请用 App 自带的 CLI 或 App 的插件管理界面，安装/替换后重启 App，让 Host 半边加载新代码。
+
 ## 启用组件（按需）
 
 侧栏「插件」页 → `DSH Plugins Plus` 卡片 → 打开要用的组件行开关。组件的启用状态就是那一行的开关：
@@ -34,8 +36,8 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 - 打开 `skill-filesystem-plus` → 组件行直接向全局技能注册表注册 provider，**所有预设与所有会话**都使用本插件的技能根；不动任何预设（早期版本插在预设里的行会被引擎清掉）。内置 `skill-filesystem` 继续负责它的标准根，同名技能仍由内置优先；
 - 关掉它 → provider 卸载，技能目录回到内置；预设组合不发生变化。
 - 打开 `notify-plus` → Host 开始监听会话结束、提问、审批事件并开启 WebSocket 通道；浏览器半在组件行挂载期间连接通道并弹可点击的页面通知。没有页面订阅时退回 `osascript` / `notify-send`。
-- 打开 `browser-cookie-plus` → 开始读取 Cookie、自动注入循环、注册 `browser_plus` agent 工具与 `/api/dsh-plugins-plus/browser/{state,action}`；设置里同时出现「浏览器 Cookie 同步」分区。
-- 打开 `session-file-copy-plus` → 桌面端出现文件链接右键「复制文件本体」和交付文件卡片复制按钮；浏览器半检查 `dshDesktop`，普通网页端不显示。
+- 打开 `browser-cookie-plus` → 开始读取 Cookie、自动注入循环、注册 `browser_plus` agent 工具与 `/api/dsh-plugins-plus/browser/{state,action}`；设置里同时出现「浏览器 Cookie 同步」分区。为桥接而**自动重启 App 默认关闭**，需要时在分区里勾选「自动启用桥接」，下次启动 DSH 生效。高级设置里的 CDP 端口与浏览器用户数据目录也可编辑。
+- 打开 `session-file-copy-plus` → 桌面端出现文件链接右键「复制文件本体」和交付文件卡片复制按钮；浏览器半检查 `dshDesktop`，普通网页端不显示。该界面需要 DSH 0.4 及以上（使用其 `contextMenus` 客户端服务）；旧 Host 仍会挂载 Host 行并提供复制路由，但不显示复制菜单。
 
 ## 配置（设置 → DSH Plus）
 
@@ -52,7 +54,7 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 - **全局配置**：接管哪些 agent 预设（勾选 / 全部 / 不接管）。所有组件默认继承它。
 - **每个组件卡片**：生效范围（继承全局 / 单独指定）、组件参数（扫描层、上级目录、文件名、字节预算…）、当前每个预设的接管状态。
 
-浏览器 Cookie 同步有独立设置分区 **设置 → 浏览器 Cookie 同步**（也可从组件行的「配置」进入），读写的仍是核心行的 `components['browser-cookie-plus']`：来源浏览器 / profile、共享范围、自动注入 / 自动桥接 / 注入后刷新、检查间隔，以及桥接状态与「立即同步并注入 / 仅注入 / 重新扫描」操作。
+浏览器 Cookie 同步有独立设置分区 **设置 → 浏览器 Cookie 同步**（也可从组件行的「配置」进入），读写的仍是核心行的 `components['browser-cookie-plus']`：来源浏览器 / profile、共享范围、自动注入 / 自动桥接 / 注入后刷新、检查间隔、高级 CDP 端口与浏览器用户数据目录，以及桥接状态与「立即同步并注入 / 仅注入 / 重新扫描」操作。
 
 并入功能的接口都在本 bundle 前缀下：
 
@@ -107,14 +109,16 @@ dsh plugin --profile <profile> remove @local/session-file-copy
 
 | DSH 版本 | 状态 |
 |---|---|
-| `0.4.0-alpha.1` | ✅ 已实测：0.4.0-alpha.1 类型校验、隔离 profile link 安装、三个并入组件挂载/卸载、运行中的桌面 profile 以本地 link 热安装成功、旧独立 bundle 已停用、`browser_plus` 状态查询与 Cookie 同步在线 |
-| `0.3.0-rc.4` | ✅ 已实测：按 0.3.0-rc.4 类型校验、link 安装、bundle 加载、三个并入组件挂载/卸载、浏览器设置写入、功能路由在线 |
+| `0.4.0-alpha.1` | ✅ 0.4.1 已实测：按 0.4.0-alpha.1 类型校验；隔离 profile link 安装；三个并入组件挂载/卸载；预设不变；未认证的功能 HTTP 与 WebSocket 请求被拒；已登录 WebSocket 可建立；卸载后并入路由全部撤回（E2E 12/12） |
+| `0.3.0-rc.4` | ✅ 已实测：按 0.3.0-rc.4 类型校验；link 安装；bundle 加载；三个并入组件的 Host 行挂载/卸载；浏览器设置写入；同一套认证与路由撤回 E2E（12/12）。客户端没有 `contextMenus`，`session-file-copy-plus` 的桌面 UI 需要 0.4；通知页面在该版本回退为同源 WebSocket |
 | `0.3.0-rc.1` | ✅ 已实测：安装闸门（DSH 自己的 `evaluatePluginCompatibility`）、bundle 加载、设置命名空间在线、真实 `0.3.0-rc.1` 上的接管写盘与释放、`presets[].broken` 为空 |
 | `0.2.0-rc.2` – `0.2.2-rc.5` | ✅ 已按 `0.2.0-rc.2` 类型校验；安装闸门通过 |
 | `0.2.0-rc.1` | ✅ 已实测：安装闸门、bundle 加载、真实链路 E2E（安装 → 接管 → 释放 → 清理）、客户端模块图 |
 | `0.1.7-alpha.2` – `0.1.7-rc.2` | ✅ 已声明的 peer 范围覆盖；本次 0.3.0 迭代未复测 |
 
 设计目标是 DSH 在 `0.1.7` 线上长出来的插件 API：`settings.section`、`plugins.bundle.config`、`plugins.row.config`、`ctx.configForms`、`ctx.configEditor`、`agentPresets.compositionInventory`。
+
+三个全局功能是 0.4.0 引入的。在 0.3 上 Host 行与认证路由可用，但完整桌面体验（文件复制菜单、connection 提供的 WebSocket）需要 0.4。
 
 DSH 对名字以 `@deepseek-ai/dsh` 开头的 `peerDependencies` 有硬性兼容闸门：范围不满足运行版本时，安装器会**直接拒绝**，且加载时 DSH 会**跳过整个 bundle**（所有行、设置分区、只读路由一起消失——现象就是"DSH 升级后插件凭空不见了"）。所以声明的范围必须覆盖所有受支持的发行线。注意 `^0.2.0` **不匹配** `0.2.0-rc.1`，因为预发布版排序低于正式版；`0.3.0-rc.1` 需要单独写进范围也是同一个原因。0.3.0 带来一处类型变化：`ToolExecution.parent` 由父 token 本身改成 `{ token, host }`，注入管线通过 `parentToken()` 兼容两条线。
 
@@ -127,8 +131,14 @@ pnpm install --ignore-scripts
 pnpm resolve-types     # 从正在运行的 DSH 安装解析 @deepseek-ai/* 类型（.dsh-types/，gitignore）
 pnpm typecheck         # 期望 0 错误
 pnpm build             # tsdown → lib/{index,agent-instructions,skill-filesystem,notify-plus,browser-cookie-plus,session-file-copy-plus,*-preset,client}.js
-pnpm smoke             # 55 项检查：schema / 全局功能组件 / 继承 / 接管规划 / 迁移 / client 契约 / 并入组件语义
+pnpm smoke             # 58 项检查：schema / 全局功能组件 / 继承 / 接管规划 / 迁移 / client 契约 / 并入组件语义
+
+# 真实隔离 profile 的 E2E：认证、WebSocket 准入、预设不变、路由撤回
+node scripts/e2e/run-global-components.mjs                                   # App 自带 CLI（0.4）
+DSH_CLI="$(command -v dsh)" node scripts/e2e/run-global-components.mjs      # 指定 CLI，例如 0.3.0-rc.4
 ```
+
+E2E 自建临时 `DSH_HOME`；启用组件前就把 CDP 指向不可达端口并关闭自动注入 / 自动桥接，不读真实浏览器 Cookie，也不会重启桌面 App。
 
 改完代码要立即看效果：
 
@@ -142,6 +152,7 @@ pnpm build && # 重启 DSH
 
 ```bash
 pnpm typecheck && pnpm build && pnpm smoke
+node scripts/e2e/run-global-components.mjs
 grep -c 'plugins.bundle.config' lib/client.js            # ≥1：注册了 bundle 配置页
 head -c 80 lib/client.js | grep -c '__ModuleLoader__'    # 1：client 是 CJS factory 包装
 grep -rn 'from "\./.*\.d\.ts"' lib/*.js                  # 0 行：不得把类型当运行时模块

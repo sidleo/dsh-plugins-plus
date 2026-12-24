@@ -137,6 +137,9 @@ check('normalizes browser-cookie-plus settings from a hand-edited subtree', () =
   assert.equal(valid.scope, 'allowlist')
   assert.equal(valid.cdpPort, 9222)
   assert.equal(valid.refreshSeconds, 120)
+  assert.equal(browser.autoBridge, false)
+  assert.equal(bundle.BROWSER_COOKIE_DEFAULTS.autoBridge, false, 'auto restarting the desktop app is opt-in')
+  assert.equal(bundle.normalizeBrowserConfig({}).autoBridge, false)
 })
 
 check('ships the three merged features as global components', () => {
@@ -478,6 +481,38 @@ check('leaves rows alone while a component has never mounted', () => {
   assert.deepEqual(unmanaged.next, takeover.next)
 })
 
+await checkAsync('a pure global feature does not trigger preset rewrites', async () => {
+  // The user removed a shipped row from this preset. Mounting a feature that
+  // owns no preset row (notify/browser/file-copy) must not run mergeRows and
+  // silently add that row back.
+  const custom = { ...shipped, plugins: shipped.plugins.filter(row => row.id !== 'tool-bash') }
+  const compositions = [{
+    presetId: 'standard',
+    rowId: 'preset-standard',
+    inherited: shipped,
+    override: custom,
+    overridden: true,
+    base: custom,
+    rows: bundle.rowsOf(custom),
+    inheritedRows: bundle.rowsOf(shipped),
+  }]
+  let edits = 0
+  const engine = {
+    editor: {
+      configuration: () => [],
+      edit: async () => { edits += 1; return custom },
+    },
+    components: bundle.COMPONENTS,
+    mounted: () => new Set(['notify-plus']),
+    everMounted: () => new Set(['notify-plus']),
+    selection: () => ({ mode: 'none', presets: [] }),
+  }
+  const report = await bundle.reconcile(engine, compositions, 'smoke')
+  assert.equal(edits, 0, 'a notification-only mount must not edit presets')
+  assert.equal(report.written, 0)
+  assert.equal(report.entries[0]?.action, 'none')
+})
+
 await checkAsync('repairs a broken preset that carries an earlier release\'s pipeline row', () => {
   // The shape that made a user's own preset unusable: the preset still names
   // the discontinued standalone package, which is gone from the profile, so the
@@ -662,9 +697,9 @@ check('does not overwrite a browser setting the profile already declares', () =>
   )
   assert.deepEqual(merged['browser-cookie-plus'], {
     refreshSeconds: 30,
-    autoInject: false,
+    autoInject: true,
     browser: 'chrome',
-  }, 'merging a seed must keep existing profile fields inside the same component section')
+  }, 'merging a seed must keep existing profile fields, including an explicit value that raced the edit')
 })
 
 check('browser settings use their own import marker after the older migration already ran', () => {
@@ -989,6 +1024,25 @@ checkRender(
   'plugins.row.config:@sidleo3/dsh-plugins-plus#notify-plus',
   ['notify-plus', '此组件没有可配置参数', '未启用'],
 )
+
+check('browser settings patch keeps the advanced fields the user edited', () => {
+  const value = client.buildBrowserSettingsPatch({
+    browser: 'auto',
+    profile: '',
+    scope: 'all',
+    domainsText: '',
+    includeSessionCookies: true,
+    autoInject: true,
+    autoBridge: true,
+    reloadAfterInject: true,
+    refreshSeconds: '60',
+    cdpPort: '9222',
+    userDataDir: '/tmp/ud',
+  })
+  assert.equal(value.cdpPort, 9222)
+  assert.equal(value.userDataDir, '/tmp/ud')
+  assert.equal(value.autoBridge, true)
+})
 
 // The scan-root preview and the run log used to sit on the configuration page;
 // both are gone — the log is a link to the Host route, so the page stays
@@ -1448,11 +1502,12 @@ check('notify host registers the merged paths, prepends the waterfalls and pushe
     name === 'sessionTitle' ? { get: () => ({ title: '通知组件' }) }
       : name === 'dshPluginsPlus' ? service
         : name === 'webServer' ? webServer
+          : name === 'connection' ? { admit: () => ({ peer: {} }) }
           : undefined
   const ctx = {
-    on(name, fn, prepend) {
+    on(name, fn, options) {
       handlers.set(name, fn)
-      prepends.set(name, prepend === true)
+      prepends.set(name, options?.prepend === true)
       return () => {}
     },
     get,
@@ -1586,6 +1641,84 @@ check('browser cookie filtering, CDP conversion and summaries', () => {
   ])
 })
 
+await checkAsync('browser CDP injection reports empty and partial failures and can revoke cookies', async () => {
+  const makeSocket = handle => {
+    const listeners = new Map()
+    return {
+      addEventListener(type, listener) {
+        const list = listeners.get(type) || []
+        list.push(listener)
+        listeners.set(type, list)
+      },
+      send(raw) {
+        const request = JSON.parse(raw)
+        const reply = handle(request)
+        if (!reply) return
+        queueMicrotask(() => {
+          for (const listener of listeners.get('message') || []) {
+            listener({ data: JSON.stringify(reply) })
+          }
+        })
+      },
+      close() {},
+    }
+  }
+  const target = {
+    id: 't1',
+    url: 'https://a/',
+    webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/t1',
+  }
+  const cookies = [
+    { name: 'a', value: '1', url: 'https://a/' },
+    { name: 'b', value: '2', domain: '.example.com', path: '/' },
+  ]
+  const empty = await browserBundle.injectToTarget({
+    target,
+    cookies: [],
+    connect: async () => { throw new Error('empty cookie list must not connect') },
+  })
+  assert.equal(empty.ok, false)
+  assert.equal(empty.count, 0)
+  assert.match(empty.error, /没有可注入/)
+
+  const partialSocket = makeSocket(request => {
+    if (request.method === 'Network.setCookies') {
+      return { id: request.id, error: { message: 'one cookie is invalid' } }
+    }
+    if (request.method === 'Network.setCookie') {
+      return request.params.name === 'a'
+        ? { id: request.id, result: { success: true } }
+        : { id: request.id, error: { message: 'invalid cookie' } }
+    }
+    return { id: request.id, result: {} }
+  })
+  const partial = await browserBundle.injectToTarget({
+    target,
+    cookies,
+    connect: async () => partialSocket,
+  })
+  assert.equal(partial.ok, false, 'a partial write must not be reported as complete success')
+  assert.equal(partial.count, 1)
+  assert.equal(partial.failed, 1)
+  assert.match(partial.error, /部分 Cookie 写入失败：1\/2/)
+
+  const deleteCalls = []
+  const deleteSocket = makeSocket(request => {
+    if (request.method === 'Network.deleteCookies') deleteCalls.push(request.params)
+    return { id: request.id, result: {} }
+  })
+  const removed = await browserBundle.deleteCookiesFromTarget({
+    target,
+    cookies,
+    connect: async () => deleteSocket,
+  })
+  assert.equal(removed.removed, 2)
+  assert.equal(removed.failed, 0)
+  assert.equal(deleteCalls[0].url, 'https://a/')
+  assert.equal(deleteCalls[1].domain, '.example.com')
+  assert.equal(deleteCalls[1].path, '/')
+})
+
 check('browser auto-bridge decision, parent command parsing and relaunch script', () => {
   const now = 1_790_000_000_000
   const parent = { isDesktopApp: true, hasDebugPort: false }
@@ -1647,6 +1780,21 @@ check('browser auto-bridge decision, parent command parsing and relaunch script'
   assert.match(script, /--remote-debugging-port="\$PORT"/)
   assert.match(script, /open -a "\$APP_BUNDLE"/)
   assert.match(script, /write_result failed port-not-ready/)
+  assert.ok(script.includes("APP_BUNDLE='/Applications/DeepSeek Harness.app'"))
+  assert.ok(script.includes('Electron/'))
+  assert.ok(script.includes('dsh-app://'))
+  assert.ok(script.includes("osascript -e 'quit app \"DeepSeek Harness\"'"))
+  const quoted = browserBundle.buildRelaunchScript({
+    appBundle: '/tmp/$(id).app',
+    executableName: '$(id)',
+    port: 9222,
+    logFile: "/tmp/$(id)'s/relaunch.log",
+    resultFile: '/tmp/result.json',
+  })
+  assert.ok(quoted.includes("APP_BUNDLE='/tmp/$(id).app'"))
+  assert.ok(quoted.includes("APP_BIN='/tmp/$(id).app/Contents/MacOS/$(id)'"))
+  assert.ok(quoted.includes("LOG='/tmp/$(id)'\\''s/relaunch.log'"))
+  assert.ok(quoted.includes("osascript -e 'quit app \"$(id)\"'"))
 })
 
 check('session file copy host registers the merged authenticated copy route', () => {

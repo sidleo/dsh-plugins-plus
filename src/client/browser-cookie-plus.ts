@@ -145,7 +145,7 @@ select.bpInput { max-width:260px }
         domainsText: domains.join('\n'),
         includeSessionCookies: source.includeSessionCookies !== false,
         autoInject: source.autoInject !== false,
-        autoBridge: source.autoBridge !== false,
+        autoBridge: source.autoBridge === true,
         reloadAfterInject: source.reloadAfterInject !== false,
         refreshSeconds: typeof source.refreshSeconds === 'number' && Number.isFinite(source.refreshSeconds) ? String(source.refreshSeconds) : '60',
         cdpPort: typeof source.cdpPort === 'number' && Number.isFinite(source.cdpPort) ? String(source.cdpPort) : '0',
@@ -231,7 +231,11 @@ select.bpInput { max-width:260px }
     function Hint(props) {
       const tone = props.tone;
       const cls = tone === 'warn' ? 'bpWarn' : tone === 'error' ? 'bpErr' : tone === 'ok' ? 'bpOk' : 'bpHint';
-      return e('p', { className: cls }, props.text);
+      return e('p', {
+        className: cls,
+        role: tone === 'error' ? 'alert' : tone === 'ok' ? 'status' : undefined,
+        'aria-live': tone === 'error' || tone === 'ok' ? 'polite' : undefined,
+      }, props.text);
     }
 
     function Field(props) {
@@ -241,6 +245,7 @@ select.bpInput { max-width:260px }
         e('span', { className: 'bpLabel' }, props.label),
         e('input', {
           className: 'bpInput',
+          'aria-label': props.label,
           type: props.type || 'text',
           value: props.value === undefined || props.value === null ? '' : String(props.value),
           placeholder: props.placeholder || '',
@@ -264,6 +269,7 @@ select.bpInput { max-width:260px }
           'select',
           {
             className: 'bpInput',
+            'aria-label': props.label,
             value: props.value === undefined || props.value === null ? '' : String(props.value),
             disabled: props.disabled === true,
             onChange: (ev) => props.onChange(ev.target.value),
@@ -328,6 +334,7 @@ select.bpInput { max-width:260px }
       const [saveErr, setSaveErr] = React.useState('');
       const [actionErr, setActionErr] = React.useState('');
       const [disabled, setDisabled] = React.useState(false);
+      const stateRequestSeq = React.useRef(0);
 
       // Re-seed the draft whenever the accepted configuration moves (our own
       // save, a write from another surface, or the first read landing).
@@ -346,9 +353,12 @@ select.bpInput { max-width:260px }
         const pull = async () => {
           if (inflight) return;
           inflight = true;
+          const seq = ++stateRequestSeq.current;
           try {
-            const next = await api('/state?refresh=1');
-            if (!alive) return;
+            // The four-second poll is a cheap cached read. Force a full
+            // catalog/bridge/cookie re-read only for explicit refresh actions.
+            const next = await api('/state');
+            if (!alive || seq !== stateRequestSeq.current) return;
             loadedOnce = true;
             setState(next);
             setDisabled(false);
@@ -392,7 +402,9 @@ select.bpInput { max-width:260px }
         run(
           'reload',
           async () => {
+            const seq = ++stateRequestSeq.current;
             const next = await api('/state?refresh=1');
+            if (seq !== stateRequestSeq.current) return;
             setState(next);
             setDisabled(false);
             setLoadErr('');
@@ -405,6 +417,7 @@ select.bpInput { max-width:260px }
           name || action,
           async () => {
             const res = await post('/action', { action });
+            stateRequestSeq.current += 1;
             if (res && res.state) {
               setState(res.state);
               setDisabled(false);
@@ -428,13 +441,7 @@ select.bpInput { max-width:260px }
           setNotice('');
           return;
         }
-        const base = savedSettings && typeof savedSettings === 'object' ? savedSettings : {};
-        const value = {
-          ...patch,
-          // Not editable on this page, but must survive a full-section set.
-          cdpPort: typeof base.cdpPort === 'number' ? base.cdpPort : 0,
-          userDataDir: typeof base.userDataDir === 'string' ? base.userDataDir : '',
-        };
+        const value = patch;
         run(
           'save',
           async () => {
@@ -450,6 +457,7 @@ select.bpInput { max-width:260px }
             setSaveErr('');
             setNotice('设置已保存');
             try {
+              stateRequestSeq.current += 1;
               const next = await api('/state?refresh=1');
               setState(next);
               setDisabled(false);
@@ -553,7 +561,7 @@ select.bpInput { max-width:260px }
             e(Hint, {
               tone: 'warn',
               text:
-                '浏览器 Cookie 同步组件尚未启用：请在侧栏「插件」页打开 browser-cookie-plus 行。启用后这里会显示桥接状态与注入操作；下方仍可先保存来源和共享范围配置。',
+                '浏览器 Cookie 同步组件尚未启用，或当前 DSH 进程仍在运行旧版 Host（Host 端只在启动时加载，请重启 DSH）。请在侧栏「插件」页确认 browser-cookie-plus 行已开启；启用并重启后仍看到本提示，请检查插件是否加载成功。',
             }),
           )
         : null;
@@ -570,6 +578,8 @@ select.bpInput { max-width:260px }
             : '（刚自动重启过，本次跳过以避免循环）';
         } else if (autoBridgeState.reason === 'max-attempts') {
           detail = '（连续多次未成功，进入冷却；下次启动会再自动尝试）';
+        } else if (autoBridgeState.reason === 'restart-required') {
+          detail = '（已开启，将在下次启动 DSH 时生效）';
         } else if (autoBridgeState.reason === 'retry-after-failure') {
           detail = '（上次未成功，本次自动重试）';
         } else if (autoBridgeState.reason === 'cooldown-expired') {
@@ -659,7 +669,9 @@ select.bpInput { max-width:260px }
               }),
               e(Hint, {
                 text:
-                  '插件会在 DSH 启动时自动处理：检测到本次启动没带调试端口，就自动带端口重启一次（窗口关掉几秒后自动回来），无需手动操作；失败时本实例保持可用，下次启动会自动重试。',
+                  settings && settings.autoBridge === true
+                    ? '已开启自动启用桥接：下次启动 DSH 时若未带调试端口，会自动带端口重启一次（窗口关掉几秒后自动回来）。'
+                    : '当前未开启自动重启。可在下方勾选「正常启动时自动启用桥接」，或手动以 --remote-debugging-port 启动 DSH。',
               }),
               e(Hint, { text: '调试端口只监听本机 127.0.0.1；日志：$DSH_HOME/browser-plus/relaunch.log' }),
               bridge && bridge.error && bridge.hint ? e(Hint, { text: bridge.hint }) : null,
@@ -742,6 +754,7 @@ select.bpInput { max-width:260px }
               e('span', { className: 'bpLabel' }, '域名白名单（每行一个）'),
               e('textarea', {
                 className: 'bpInput bpTextarea',
+                'aria-label': '域名白名单（每行一个）',
                 value: draft.domainsText,
                 disabled: configDisabled,
                 placeholder: '.example.com\n.example.org',
@@ -762,7 +775,7 @@ select.bpInput { max-width:260px }
             value: draft ? draft.refreshSeconds : '60',
             disabled: configDisabled,
             onChange: (value) => patchDraft({ refreshSeconds: value }),
-            hint: '10–3600 秒；Cookie 数据库没有变化时不会真正重读',
+            hint: '10–3600 秒；自动注入按此间隔重读 Cookie 数据库，状态轮询只读缓存',
           }),
         ),
         e(
@@ -816,7 +829,7 @@ select.bpInput { max-width:260px }
             disabled: configDisabled,
             onChange: (value) => patchDraft({ autoBridge: value }),
             label: '正常启动时自动启用桥接',
-            hint: 'DSH 未带调试端口启动时，自动退出并带端口重开一次（无需任何操作）',
+            hint: '下次启动生效：DSH 未带调试端口启动时，自动退出并带端口重开一次',
           }),
         ),
         e(
@@ -949,4 +962,4 @@ export function injectBrowserStyles() {
   injectStyles()
 }
 
-export { BrowserPlusPage }
+export { BrowserPlusPage, buildPatch as buildBrowserSettingsPatch }

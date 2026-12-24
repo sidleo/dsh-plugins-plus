@@ -178,7 +178,9 @@ export const BROWSER_COOKIE_DEFAULTS: BrowserCookieConfig = {
   scope: 'all',
   domains: [],
   autoInject: true,
-  autoBridge: true,
+  // Opt-in: relaunching the whole desktop app is disruptive and must not be a
+  // side effect of simply enabling the component.
+  autoBridge: false,
   includeSessionCookies: true,
   cdpPort: 0,
   userDataDir: '',
@@ -273,7 +275,7 @@ export const Config = z.object({
         scope: z.union([z.const('all'), z.const('allowlist')]).default('all'),
         domains: z.array(z.string()).default([]),
         autoInject: z.boolean().default(true),
-        autoBridge: z.boolean().default(true),
+        autoBridge: z.boolean().default(false),
         includeSessionCookies: z.boolean().default(true),
         cdpPort: z.number().default(0),
         userDataDir: z.string().default(''),
@@ -447,7 +449,7 @@ export function normalizeBrowserConfig(value: unknown): BrowserCookieConfig {
     scope,
     domains,
     autoInject: source.autoInject !== false,
-    autoBridge: source.autoBridge !== false,
+    autoBridge: source.autoBridge === true,
     includeSessionCookies: source.includeSessionCookies !== false,
     cdpPort,
     userDataDir: typeof source.userDataDir === 'string' ? source.userDataDir.trim() : '',

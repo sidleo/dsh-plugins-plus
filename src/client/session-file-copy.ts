@@ -102,9 +102,13 @@ async function copyFile(payload) {
 function presentedCoordinates(actionUrl) {
   const url = new URL(actionUrl, document.baseURI)
   const sessionId = url.searchParams.get('sessionId')
-  const seq = Number(url.searchParams.get('seq'))
-  const index = Number(url.searchParams.get('index'))
+  const rawSeq = url.searchParams.get('seq')
+  const rawIndex = url.searchParams.get('index')
+  const seq = Number(rawSeq)
+  const index = Number(rawIndex)
   if (sessionId === null || sessionId.length === 0
+    || rawSeq === null || rawIndex === null
+    || !/^\d+$/.test(rawSeq) || !/^\d+$/.test(rawIndex)
     || !Number.isSafeInteger(seq) || seq < 0
     || !Number.isSafeInteger(index) || index < 0) {
     throw new Error('Invalid file coordinates.')
@@ -157,7 +161,13 @@ export function startSessionFileCopy(ctx) {
 
   const slots = ctx.get('slots')
   const contextMenus = ctx.get('contextMenus')
-  if (!slots || !contextMenus) return null
+  if (!slots) return null
+  if (!contextMenus) {
+    // `deliverables.file.actions` and `contextMenus` are 0.4-era client
+    // contracts; older hosts do not have the file context menu service.
+    console.warn('[dsh-plugins-plus] session-file-copy-plus requires DSH 0.4 or newer')
+    return () => {}
+  }
   const locale = ctx.get('locale')
   let stopped = false
   const disposers = []

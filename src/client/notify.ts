@@ -61,14 +61,25 @@ export function startNotify(ctx) {
   /** Connect to the channel; retry if `connection` is not injected yet or on close. */
   const connect = () => {
     if (disposed || socket || !granted()) return
-    const open = ctx.get('connection')?.openWebSocket
-    if (typeof open !== 'function') {
+    const connection = ctx.get('connection')
+    if (!connection) {
       retryTimer = setTimeout(connect, RETRY_MS)
       return
     }
     let current
     try {
-      current = open(NOTIFY_SOCKET_PATH)
+      if (typeof connection.openWebSocket === 'function') {
+        current = connection.openWebSocket(NOTIFY_SOCKET_PATH)
+      } else {
+        // DSH 0.3 has no connection.openWebSocket. Its web UI is served over
+        // HTTP, so a same-origin native WebSocket still carries the signed
+        // session cookie to the Host's connection.admit check.
+        const location = globalThis.location ?? globalThis.window?.location
+        if (typeof WebSocket !== 'function' || !location?.href) return
+        const url = new URL(NOTIFY_SOCKET_PATH, location.href)
+        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+        current = new WebSocket(url.href)
+      }
     } catch {
       retryTimer = setTimeout(connect, RETRY_MS)
       return

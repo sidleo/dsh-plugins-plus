@@ -24,6 +24,7 @@ import React from 'react'
 import { startNotify } from './notify.ts'
 import { startSessionFileCopy } from './session-file-copy.ts'
 import { BrowserPlusPage, injectBrowserStyles } from './browser-cookie-plus.ts'
+export { buildBrowserSettingsPatch } from './browser-cookie-plus.ts'
 
 // `remote` is the Host-event channel: the page follows plugin-management
 // changes through it, so a row switched in the Plugins list moves the
@@ -1112,6 +1113,7 @@ function watchMountedFeatures(ctx) {
   const timers = new Set()
   let disposed = false
   let retries = 0
+  let statusRetries = 0
 
   const stop = id => {
     const dispose = active.get(id)
@@ -1132,17 +1134,32 @@ function watchMountedFeatures(ctx) {
     timers.add(timer)
   }
 
+  const retryStatus = () => {
+    if (disposed || statusRetries >= 5) return
+    statusRetries += 1
+    schedule(1000 * statusRetries)
+  }
+
   const sync = async () => {
     if (disposed) return
     let body
     try {
       const res = await fetch(API + '/status', { headers: { accept: 'application/json' } })
-      if (!res.ok) return
+      if (!res.ok) {
+        retryStatus()
+        return
+      }
       body = await res.json()
     } catch {
+      retryStatus()
       return
     }
-    if (disposed || !body || !Array.isArray(body.components)) return
+    if (disposed) return
+    if (!body || !Array.isArray(body.components)) {
+      retryStatus()
+      return
+    }
+    statusRetries = 0
     for (const feature of features) {
       const info = body.components.find(item => item && item.id === feature.id)
       const mounted = Boolean(info && info.mounted === true)
@@ -1152,6 +1169,10 @@ function watchMountedFeatures(ctx) {
           dispose = feature.start()
         } catch (error) {
           console.warn(`[dsh-plugins-plus] 启动 ${feature.id} 客户端能力失败：${String(error && error.message ? error.message : error)}`)
+          if (retries < 20) {
+            retries += 1
+            schedule(500)
+          }
           continue
         }
         if (typeof dispose === 'function') {

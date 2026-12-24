@@ -112,7 +112,9 @@ async function handleCopy(ctx: CopyContext, request: Request): Promise<Response>
   } catch (error) {
     const status = error instanceof HttpError ? error.status : 500
     return json(
-      { ok: false, message: error instanceof Error ? error.message : 'Copy failed.' },
+      // Internal service/exec errors may contain Host paths or command
+      // details; only deliberately authored HttpError messages are returned.
+      { ok: false, message: error instanceof HttpError ? error.message : 'Copy failed.' },
       status,
     )
   }
@@ -153,8 +155,37 @@ async function resolveTargetPath(
 
 /** Request body size limit and JSON shape. */
 async function readJson(request: Request): Promise<Record<string, unknown>> {
-  const text = await request.text()
-  if (text.length > MAX_BODY_BYTES) throw new HttpError(413, 'Request body too large.')
+  const declared = Number(request.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    throw new HttpError(413, 'Request body too large.')
+  }
+  let text = ''
+  if (request.body !== null) {
+    const reader = request.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel().catch(() => {})
+          throw new HttpError(413, 'Request body too large.')
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    text = new TextDecoder().decode(merged)
+  }
   let value: unknown
   try {
     value = JSON.parse(text)

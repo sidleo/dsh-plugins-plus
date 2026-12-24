@@ -191,8 +191,13 @@ interface WebServerLike {
   }): () => void
   registerUpgrade?(route: {
     path: string
-    handler: (req: UpgradeRequestLike, socket: SocketLike, head?: unknown) => void | Promise<void>
+    handler: (req: UpgradeRequestLike, socket: SocketLike, head?: unknown, peer?: unknown) => void | Promise<void>
   }): () => void
+}
+
+interface HostConnectionLike {
+  /** Reuse the Host connection's own request fence on DSH versions without a webServer auth gate. */
+  admit?(request: unknown): { rejection?: number; peer?: unknown }
 }
 
 interface WebContextLike {
@@ -263,13 +268,29 @@ export function apply(ctx: Context): void {
   // (the row still looks active, but pages can never connect). A pure Host
   // deployment has no webServer; the callback simply never runs and only the
   // system-command channel remains.
-  ctx.inject(['webServer'], webCtx => {
+  ctx.inject(['webServer', 'connection'], webCtx => {
     const context = webCtx as unknown as WebContextLike
     const webServer = context.get('webServer') as WebServerLike | undefined
+    const connection = context.get('connection') as HostConnectionLike | undefined
     if (webServer === undefined || typeof webServer.registerUpgrade !== 'function') return
 
     /** After a successful handshake the socket joins the set; Host only pushes. */
-    const upgrade = (req: UpgradeRequestLike, socket: SocketLike): void => {
+    const upgrade = (req: UpgradeRequestLike, socket: SocketLike, _head?: unknown, peer?: unknown): void => {
+      // DSH 0.4 authenticates an upgrade before calling this handler. Older
+      // host-webserver releases ignore route auth, so reuse connection.admit
+      // there instead of leaving the notification channel unauthenticated.
+      if (peer === undefined) {
+        let admission: { rejection?: number } | undefined
+        try {
+          admission = connection?.admit?.(req)
+        } catch {
+          admission = undefined
+        }
+        if (admission === undefined || admission.rejection !== undefined) {
+          socket.destroy()
+          return
+        }
+      }
       const rawKey = req.headers['sec-websocket-key']
       const key = Array.isArray(rawKey) ? rawKey[0] : rawKey
       const upgradeHeader = req.headers.upgrade
@@ -345,7 +366,7 @@ export function apply(ctx: Context): void {
   // ── Triggers ──────────────────────────────────────────────────────────
 
   const events = ctx as unknown as {
-    on(name: string, listener: (...args: any[]) => unknown, prepend?: boolean): unknown
+    on(name: string, listener: (...args: any[]) => unknown, options?: { prepend?: boolean }): unknown
     get(name: string): unknown
   }
 
@@ -412,7 +433,7 @@ export function apply(ctx: Context): void {
       })
       return next()
     },
-    true,
+    { prepend: true },
   )
 
   events.on(
@@ -429,6 +450,6 @@ export function apply(ctx: Context): void {
       })
       return next()
     },
-    true,
+    { prepend: true },
   )
 }

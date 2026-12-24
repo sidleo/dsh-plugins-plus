@@ -316,7 +316,18 @@ export async function reconcile(
       // never active here, but a managed pass still cleans up rows an earlier
       // release inserted.
       if (component.takeover === 'none') {
-        return { component, active: false, manageable: isMounted || everMounted.has(component.id) }
+        const ownsPresetRows =
+          component.builtinRowId !== undefined
+          || component.legacyPipelineRowIds.length > 0
+          || component.legacyPipelineModules.length > 0
+        return {
+          component,
+          active: false,
+          // A pure global feature (notify/browser/file-copy) owns no preset
+          // row. Mounting it must not run mergeRows over every preset and
+          // rewrite unrelated user customizations.
+          manageable: ownsPresetRows && (isMounted || everMounted.has(component.id)),
+        }
       }
       const selection = deps.selection(component.id)
       const wanted =

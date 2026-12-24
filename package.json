@@ -1,6 +1,6 @@
 {
   "name": "@sidleo3/dsh-plugins-plus",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "dsh-plugins-plus: one DSH bundle with independently switchable components — per-preset replacements for built-in plugins (agent-instructions-plus, skill-filesystem-plus) plus system notifications (notify-plus), browser cookie sync (browser-cookie-plus) and session file copy (session-file-copy-plus). Configuration lives in DSH Settings.",
   "keywords": [
     "deepseek-harness",
@@ -105,13 +105,13 @@
     "prepack": "pnpm build"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
+    "@deepseek-ai/cordis": "^4.0.4 || ^4.2.2-alpha.3",
     "@deepseek-ai/dsh-agent-preset": "^0.1.7-alpha.2 || ^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
     "@deepseek-ai/dsh-agent-preset-registry": "^0.1.7-alpha.2 || ^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
     "@deepseek-ai/dsh-client-ui-slots": "^0.1.7-alpha.2 || ^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
     "@deepseek-ai/dsh-llm": "^0.1.7-alpha.2 || ^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
     "@deepseek-ai/dsh-skill": "^0.1.7-alpha.2 || ^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
-    "@deepseek-ai/schemastery": "^3.18.4",
+    "@deepseek-ai/schemastery": "^3.18.4 || ^3.20.2-alpha.3",
     "react": "^18.2.0"
   },
   "peerDependenciesMeta": {
@@ -145,12 +145,13 @@
     "yaml": "^2.6.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
+    "@deepseek-ai/cordis": "^4.2.2-alpha.3",
     "@deepseek-ai/dsh-agent-preset": "^0.4.0-alpha.1",
     "@deepseek-ai/dsh-agent-preset-registry": "^0.4.0-alpha.1",
     "@deepseek-ai/dsh-client-ui-slots": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-llm": "^0.4.0-alpha.1",
     "@deepseek-ai/dsh-skill": "^0.4.0-alpha.1",
-    "@deepseek-ai/schemastery": "^3.18.4",
+    "@deepseek-ai/schemastery": "^3.20.2-alpha.3",
     "@types/node": "^22.20.0",
     "@types/react": "~18.3.1",
     "react": "^18.3.1",

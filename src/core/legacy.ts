@@ -174,7 +174,10 @@ export function mergeMigrationComponents(
         existing !== null && typeof existing === 'object' && !Array.isArray(existing)
           ? (existing as Record<string, unknown>)
           : {}
-      out[componentId] = { ...base, ...values }
+      // Current profile values win. The seed is computed before the config
+      // editor callback and can race a settings write; a seed must only fill
+      // what is still missing when the edit commits.
+      out[componentId] = { ...values, ...base }
     }
   }
   return out

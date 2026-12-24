@@ -16,6 +16,7 @@
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir, platform } from 'node:os'
+import type { CdpCookie } from './cookie-source.ts'
 
 const DEFAULT_USER_DATA_DIR = (() => {
   const home = homedir()
@@ -120,6 +121,22 @@ async function probePort(
   }
 }
 
+/** A CDP WebSocket is only trusted when it stays on the loopback endpoint we probed. */
+function validCdpWebSocketUrl(raw: unknown, port: number): string | null {
+  if (typeof raw !== 'string') return null
+  try {
+    const url = new URL(raw)
+    const host = url.hostname.toLowerCase()
+    const loopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+    if (url.protocol !== 'ws:' || !loopback) return null
+    if (Number(url.port) !== port) return null
+    if (!url.pathname.startsWith('/devtools/')) return null
+    return url.href
+  } catch {
+    return null
+  }
+}
+
 /** Result of one bridge discovery. */
 export interface BridgeDiscovery {
   available: boolean
@@ -166,11 +183,10 @@ export async function discoverBridge(options: {
     const hasAppTarget = probed.targets.some(
       target => typeof target?.url === 'string' && target.url.startsWith(APP_TARGET_PREFIX),
     )
-    const hasWebview = probed.targets.some(target => target?.type === 'webview')
-    // Auto discovery must hit a DSH renderer; an explicit port is relaxed to
-    // any Electron with a webview or DSH target.
-    const accepted = explicitPort || explicitDir ? hasAppTarget || hasWebview : hasAppTarget
-    if (!accepted) continue
+    // Even with an explicit port/dir, only connect to an endpoint that exposes
+    // the DSH application renderer; another Electron app's webviews must never
+    // receive the user's Chrome/Edge cookies.
+    if (!hasAppTarget) continue
     const electron = /Electron\/([\w.-]+)/.exec(probed.userAgent)
     return {
       available: true,
@@ -216,15 +232,20 @@ export interface WebviewTarget {
 export async function listWebviews(port: number, timeoutMs = 800): Promise<WebviewTarget[]> {
   const targets = (await httpJson(`http://127.0.0.1:${port}/json/list`, timeoutMs)) as any[]
   if (!Array.isArray(targets)) return []
-  return targets
-    .filter(target => target && target.type === 'webview' && typeof target.webSocketDebuggerUrl === 'string')
-    .map(target => ({
+  const out: WebviewTarget[] = []
+  for (const target of targets) {
+    if (!target || target.type !== 'webview') continue
+    const wsUrl = validCdpWebSocketUrl(target.webSocketDebuggerUrl, port)
+    if (wsUrl === null) continue
+    out.push({
       id: String(target.id || ''),
       url: String(target.url || ''),
       title: String(target.title || ''),
       parentId: target.parentId === undefined ? null : String(target.parentId),
-      webSocketDebuggerUrl: target.webSocketDebuggerUrl,
-    }))
+      webSocketDebuggerUrl: wsUrl,
+    })
+  }
+  return out
 }
 
 type SendFn = (method: string, params?: Record<string, unknown>, perCallTimeoutMs?: number) => Promise<any>
@@ -400,7 +421,7 @@ export async function injectToTarget(input: {
     return result
   }
   if (!Array.isArray(cookies) || cookies.length === 0) {
-    result.ok = true
+    result.error = '没有可注入的 Cookie'
     return result
   }
   let socket: WebSocket | undefined
@@ -428,7 +449,9 @@ export async function injectToTarget(input: {
         pollMs: reloadPollMs,
       })
     }
-    result.ok = true
+    const partial = result.failed > 0
+    result.ok = !partial
+    if (partial) result.error = `部分 Cookie 写入失败：${result.failed}/${cookies.length}`
     return result
   } catch (error) {
     result.error = error instanceof Error ? error.message : String(error)
@@ -442,6 +465,59 @@ export async function injectToTarget(input: {
       }
     }
   }
+}
+
+/**
+ * Remove the cookies this plugin previously wrote into one webview partition.
+ * Only the supplied cookie keys are deleted, so unrelated logins created by
+ * the user inside the built-in browser are left alone.
+ */
+export async function deleteCookiesFromTarget(input: {
+  target: WebviewTarget
+  cookies: readonly CdpCookie[]
+  timeoutMs?: number
+  connect?: (url: string, timeoutMs?: number) => Promise<WebSocket>
+}): Promise<{ removed: number; failed: number }> {
+  const { target, cookies, timeoutMs = 6000, connect = openWebSocket } = input
+  if (!target || typeof target.webSocketDebuggerUrl !== 'string' || cookies.length === 0) {
+    return { removed: 0, failed: 0 }
+  }
+  let socket: WebSocket | undefined
+  let removed = 0
+  let failed = 0
+  try {
+    socket = await withTimeout(connect(target.webSocketDebuggerUrl, 3000), timeoutMs, 'CDP 连接超时')
+    const send = makeSender(socket, 4000)
+    const enabled = await send('Network.enable', {})
+    if (enabled.error) throw new Error(`Network.enable 失败：${enabled.error.message || 'unknown'}`)
+    for (const cookie of cookies) {
+      if (!cookie.name || (!cookie.url && !cookie.domain)) {
+        failed += 1
+        continue
+      }
+      const params: Record<string, unknown> = { name: cookie.name }
+      if (cookie.url) params.url = cookie.url
+      else {
+        params.domain = cookie.domain
+        params.path = cookie.path || '/'
+      }
+      if (cookie.partitionKey) params.partitionKey = cookie.partitionKey
+      const response = await send('Network.deleteCookies', params).catch(() => null)
+      if (response && !response.error) removed += 1
+      else failed += 1
+    }
+  } catch {
+    failed += cookies.length
+  } finally {
+    if (socket !== undefined) {
+      try {
+        socket.close()
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+  return { removed, failed }
 }
 
 export { APP_TARGET_PREFIX }
