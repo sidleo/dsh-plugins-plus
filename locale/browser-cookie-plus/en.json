@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Browser cookie sync",
+    "description": "Reads the login cookies of your local Chrome / Edge and injects them into the DSH built-in browser's partitions through a local CDP debugging bridge, so you do not have to log in twice. Configure the source and shared scope under Settings → Browser cookie sync; cookies are decrypted in memory only, never logged or uploaded."
+  }
+}

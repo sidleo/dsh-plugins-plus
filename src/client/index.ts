@@ -21,6 +21,9 @@
  */
 
 import React from 'react'
+import { startNotify } from './notify.ts'
+import { startSessionFileCopy } from './session-file-copy.ts'
+import { BrowserPlusPage, injectBrowserStyles } from './browser-cookie-plus.ts'
 
 // `remote` is the Host-event channel: the page follows plugin-management
 // changes through it, so a row switched in the Plugins list moves the
@@ -62,6 +65,30 @@ const COMPONENTS = [
     title: 'skill-filesystem-plus',
     subtitle: '全局增量补充内置 skill-filesystem 的技能根（内置保留并优先）',
     kind: 'skills',
+    takeoverMode: 'none',
+  },
+  {
+    id: 'notify-plus',
+    rowId: 'notify-plus',
+    title: 'notify-plus',
+    subtitle: '会话结束、模型需要你回答或确认时的系统通知',
+    kind: 'notify',
+    takeoverMode: 'none',
+  },
+  {
+    id: 'browser-cookie-plus',
+    rowId: 'browser-cookie-plus',
+    title: 'browser-cookie-plus',
+    subtitle: '把本机 Chrome / Edge 的登录 Cookie 注入 DSH 内置浏览器',
+    kind: 'browser',
+    takeoverMode: 'none',
+  },
+  {
+    id: 'session-file-copy-plus',
+    rowId: 'session-file-copy-plus',
+    title: 'session-file-copy-plus',
+    subtitle: '在文件链接或交付卡片上复制文件本体到桌面剪贴板',
+    kind: 'file-copy',
     takeoverMode: 'none',
   },
 ]
@@ -486,6 +513,18 @@ function TakeoverChips(props) {
 function ComponentParams(props) {
   const { component, value, disabled, onChange } = props
   const set = patch => onChange({ ...value, ...patch })
+  if (component.kind === 'notify') {
+    return h('div', { className: 'dppHint' },
+      '此组件没有可配置参数。启用后，窗口开着时由页面弹可点击的系统通知，点击可跳回对应会话；没有页面订阅时退回 osascript / notify-send。子代理会话与用户主动停止不通知。')
+  }
+  if (component.kind === 'browser') {
+    return h('div', { className: 'dppHint' },
+      '浏览器来源、共享范围、桥接状态与注入操作在独立页面配置：设置 → 浏览器 Cookie 同步（或在侧栏「插件」页点本组件行的 Configure）。Cookie 只在本机内存中解密，不写日志、不上传网络。')
+  }
+  if (component.kind === 'file-copy') {
+    return h('div', { className: 'dppHint' },
+      '此组件没有可配置参数。仅在 DSH 桌面端显示「复制文件本体」入口（文件链接右键与交付文件卡片按钮）；复制写入运行 Host 的那台机器的剪贴板，文件不会上传。')
+  }
   if (component.kind === 'skills') {
     const dirs = value.parentDirs || []
     const move = (index, delta) => {
@@ -652,6 +691,15 @@ function ComponentCard(props) {
   // A global-layer component has no preset selection: it applies everywhere.
   const globalComponent = component.takeoverMode === 'none'
   const inherited = value.useGlobalPresets !== false
+  const configurable = component.kind === 'instructions' || component.kind === 'skills'
+  const globalHint =
+    component.kind === 'skills'
+      ? '全局生效：所有预设与所有会话都使用本插件的技能根；内置 skill-filesystem 保留，同名技能仍由内置优先。'
+      : component.kind === 'browser'
+        ? '全局生效：所有会话共享浏览器 Cookie 同步；仅带桌面剪贴板的 Host（macOS）可解密并注入。'
+        : component.kind === 'notify'
+          ? '全局生效：所有会话的结束、待回答与待确认都会通知；子代理会话不通知。'
+          : '全局生效：所有会话的文件链接与交付卡片都提供复制文件本体入口（仅 DSH 桌面端）。'
 
   return h(
     'section',
@@ -677,7 +725,7 @@ function ComponentCard(props) {
             { className: 'dppSection' },
             h('div', { className: 'dppSectionTitle' }, '生效范围'),
             globalComponent
-              ? h('div', { className: 'dppHint' }, '全局生效：所有预设与所有会话都使用本插件的技能根；内置 skill-filesystem 保留，同名技能仍由内置优先。')
+              ? h('div', { className: 'dppHint' }, globalHint)
               : h(
                   'div',
                   null,
@@ -739,12 +787,14 @@ function ComponentCard(props) {
           globalComponent && !mounted
             ? h('div', { className: 'dppHint' }, '组件未启用：可在侧栏「插件」页把该行打开。')
             : null,
-          h(
-            'div',
-            { className: 'dppActions' },
-            h('button', { type: 'button', className: 'dppBtn dppBtnPrimary', disabled, onClick: onSave }, '保存'),
-            h('button', { type: 'button', className: 'dppBtn', disabled, onClick: onReset }, '恢复默认（清除覆盖）'),
-          ),
+          configurable
+            ? h(
+                'div',
+                { className: 'dppActions' },
+                h('button', { type: 'button', className: 'dppBtn dppBtnPrimary', disabled, onClick: onSave }, '保存'),
+                h('button', { type: 'button', className: 'dppBtn', disabled, onClick: onReset }, '恢复默认（清除覆盖）'),
+              )
+            : null,
         )
       : null,
   )
@@ -899,7 +949,7 @@ function DshPlusPage(props) {
           'div',
           { className: 'dppHead' },
           h('h2', { className: 'dppTitle' }, 'DSH Plus'),
-          h('p', { className: 'dppIntro' }, '内置插件的增强替代：每个组件可单独开关。指令注入按 agent 预设接管，技能发现全局生效。配置写入当前 profile 的 cordis.patch.yml。'),
+          h('p', { className: 'dppIntro' }, '内置插件的增强替代与配套工具：每个组件可单独开关。指令注入按 agent 预设接管，其余组件全局生效。配置写入当前 profile 的 cordis.patch.yml。'),
         )
       : null,
 
@@ -929,9 +979,9 @@ function DshPlusPage(props) {
       h(
         'button',
         { type: 'button', className: 'dppCardHead', onClick: () => toggleOpen('global') },
-        h('span', { className: 'dppCardText' },
-          h('span', { className: 'dppCardTitle' }, '全局配置'),
-          h('span', { className: 'dppCardSub' }, 'agent-instructions-plus 的默认接管范围；技能组件全局生效，不受此影响。'),
+          h('span', { className: 'dppCardText' },
+            h('span', { className: 'dppCardTitle' }, '全局配置'),
+            h('span', { className: 'dppCardSub' }, 'agent-instructions-plus 的默认接管范围；其余组件全局生效，不受此影响。'),
         ),
         h('span', { className: 'dppTag' }, `${presets.length} 个预设`),
         h(Chevron, { open: openIds.includes('global') }),
@@ -955,7 +1005,7 @@ function DshPlusPage(props) {
                 })
               : null,
             h('div', { className: 'dppHint' },
-              '接管 = 在该预设的组合里禁用内置 agent-instructions 行、加入本插件的行；取消后内置实现自动恢复。改动影响之后新建的会话。技能组件在所有预设下都生效，无需选择。'),
+              '接管 = 在该预设的组合里禁用内置 agent-instructions 行、加入本插件的行；取消后内置实现自动恢复。改动影响之后新建的会话。其余组件（技能发现、系统通知、浏览器 Cookie 同步、会话文件复制）全局生效，无需选择。'),
             h('div', { className: 'dppActions' },
               h('button', { type: 'button', className: 'dppBtn dppBtnPrimary', disabled, onClick: saveGlobal }, '保存全局配置'),
               h('button', { type: 'button', className: 'dppBtn', disabled: busy, onClick: reconcileNow }, '立即应用'),
@@ -1037,12 +1087,116 @@ function page(ctx, mode, focus) {
   }
 }
 
+/** Wrap the browser-cookie-plus settings page in the plugin context. */
+function browserPage(ctx, head) {
+  return function BrowserCookiePlusSlot() {
+    return h(BrowserPlusPage, { ctx, head })
+  }
+}
+
+/**
+ * Mount browser-half capabilities (notify socket, session-file-copy menus)
+ * only while their component rows are enabled. The Host status route lists
+ * mounted components; plugin-manager changes trigger a re-read, with two
+ * delayed reads because a row's first mount lands slightly after the event.
+ */
+function watchMountedFeatures(ctx) {
+  if (typeof window === 'undefined' || typeof document === 'undefined' || typeof fetch !== 'function') {
+    return () => {}
+  }
+  const features = [
+    { id: 'notify-plus', start: () => startNotify(ctx) },
+    { id: 'session-file-copy-plus', start: () => startSessionFileCopy(ctx) },
+  ]
+  const active = new Map()
+  const timers = new Set()
+  let disposed = false
+  let retries = 0
+
+  const stop = id => {
+    const dispose = active.get(id)
+    if (!dispose) return
+    active.delete(id)
+    try {
+      dispose()
+    } catch {
+      // The capability may already be gone with its row/slot.
+    }
+  }
+
+  const schedule = delay => {
+    const timer = setTimeout(() => {
+      timers.delete(timer)
+      void sync()
+    }, delay)
+    timers.add(timer)
+  }
+
+  const sync = async () => {
+    if (disposed) return
+    let body
+    try {
+      const res = await fetch(API + '/status', { headers: { accept: 'application/json' } })
+      if (!res.ok) return
+      body = await res.json()
+    } catch {
+      return
+    }
+    if (disposed || !body || !Array.isArray(body.components)) return
+    for (const feature of features) {
+      const info = body.components.find(item => item && item.id === feature.id)
+      const mounted = Boolean(info && info.mounted === true)
+      if (mounted && !active.has(feature.id)) {
+        let dispose
+        try {
+          dispose = feature.start()
+        } catch (error) {
+          console.warn(`[dsh-plugins-plus] 启动 ${feature.id} 客户端能力失败：${String(error && error.message ? error.message : error)}`)
+          continue
+        }
+        if (typeof dispose === 'function') {
+          active.set(feature.id, dispose)
+          retries = 0
+        } else if (dispose === null) {
+          // Required client services are not available yet: retry briefly.
+          if (retries < 20) {
+            retries += 1
+            schedule(500)
+          }
+        }
+      } else if (!mounted && active.has(feature.id)) {
+        stop(feature.id)
+      }
+    }
+  }
+
+  void sync()
+  const remote = ctx.get('remote')
+  let off
+  if (remote && typeof remote.$on === 'function') {
+    off = remote.$on('plugin-manager/changed', () => {
+      void sync()
+      schedule(SETTLE_READ_MS)
+      schedule(SETTLE_READ_LATE_MS)
+    })
+  }
+
+  return () => {
+    disposed = true
+    off?.()
+    for (const timer of timers) clearTimeout(timer)
+    timers.clear()
+    for (const id of [...active.keys()]) stop(id)
+  }
+}
+
 /**
  * Register the page in every surface this DSH version offers.
  * @param ctx - the client plugin context.
  */
 export function apply(ctx) {
   injectStyles()
+  injectBrowserStyles()
   const slots = ctx.get('slots')
   if (slots === undefined) {
     console.warn('[dsh-plugins-plus] slots service unavailable — configuration page not registered')
@@ -1068,6 +1222,14 @@ export function apply(ctx) {
       page(ctx, 'section'),
     ))
 
+  // Settings → the browser cookie bridge gets its own section (same page can
+  // be reached from the component row's Configure control).
+  slots.inject('settings.section', () =>
+    slots.register(
+      { name: 'settings.section', id: 'browser-cookie-plus', order: 65, label: '浏览器 Cookie 同步' },
+      browserPage(ctx, true),
+    ))
+
   // Sidebar Plugins → this bundle's page (keyed by package name).
   slots.inject('plugins.bundle.config', () =>
     slots.register(
@@ -1077,10 +1239,11 @@ export function apply(ctx) {
 
   // Sidebar Plugins → one Configure page per component row.
   for (const component of COMPONENTS) {
+    const componentPage = component.kind === 'browser' ? browserPage(ctx, false) : page(ctx, 'row', component.id)
     slots.inject('plugins.row.config', () =>
       slots.register(
         { name: 'plugins.row.config', key: `${BUNDLE}#${component.rowId}`, locale: NS },
-        page(ctx, 'row', component.id),
+        componentPage,
       ))
   }
   // The core row's own Configure page shows the global section plus both cards.
@@ -1089,4 +1252,12 @@ export function apply(ctx) {
       { name: 'plugins.row.config', key: `${BUNDLE}#${CORE_ROW_ID}`, locale: NS },
       page(ctx, 'row'),
     ))
+
+  const disposeFeatures = watchMountedFeatures(ctx)
+  const effect = ctx.effect
+  if (typeof effect === 'function') {
+    effect.call(ctx, () => () => {
+      disposeFeatures()
+    })
+  }
 }

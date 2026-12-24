@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "浏览器 Cookie 同步",
+    "description": "读取本机 Chrome / Edge 的登录 Cookie，通过本机 CDP 调试桥注入 DSH 内置浏览器的会话分区，免去重复登录。在「设置 → 浏览器 Cookie 同步」选择来源、共享范围并同步或注入；Cookie 只在本机内存中解密，不写日志、不上传网络。"
+  }
+}

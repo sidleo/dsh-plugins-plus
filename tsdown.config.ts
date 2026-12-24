@@ -74,7 +74,7 @@ const hostOutput = (name, entry) => ({
 /**
  * Build config for @sidleo3/dsh-plugins-plus.
  *
- * Five host/preset entries (core, two component activators, two session-plane
+ * Eight host/preset entries (core, five component activators, two session-plane
  * pipelines) plus one browser half.
  */
 export default defineConfig([
@@ -90,6 +90,15 @@ export default defineConfig([
   }),
   hostOutput('dsh-plugins-plus/skill-filesystem-preset', {
     'skill-filesystem-preset': 'src/components/skill-filesystem/preset.ts',
+  }),
+  hostOutput('dsh-plugins-plus/notify-plus', {
+    'notify-plus': 'src/components/notify/index.ts',
+  }),
+  hostOutput('dsh-plugins-plus/browser-cookie-plus', {
+    'browser-cookie-plus': 'src/components/browser-cookie-plus/index.ts',
+  }),
+  hostOutput('dsh-plugins-plus/session-file-copy-plus', {
+    'session-file-copy-plus': 'src/components/session-file-copy/index.ts',
   }),
   {
     name: 'dsh-plugins-plus/client',

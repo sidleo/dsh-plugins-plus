@@ -170,6 +170,7 @@ export function planPreset(input: PlanInput): PresetPlan {
     // A global-layer component contributes no preset row; the deactivation
     // loop below still removes rows earlier releases inserted for it.
     if ((component.takeover ?? 'replace') === 'none') continue
+    if (component.builtinRowId === undefined || component.pipelineRowId === undefined || component.pipelineModule === undefined) continue
     if (!applicable) {
       problems.push(`${component.id}: 预设不含 ${component.builtinRowId} 行，无需接管`)
       continue
@@ -203,6 +204,12 @@ export function planPreset(input: PlanInput): PresetPlan {
     const { component, manageable } = intent
     if (!manageable) continue
     if (activeComponents.includes(component.id)) continue
+    if (component.builtinRowId === undefined) {
+      // A global component without a preset counterpart owns no preset row;
+      // still drop any legacy pipeline row an earlier release may have used.
+      rows = rows.filter(row => !ownsRow(component, row))
+      continue
+    }
     const shippedBuiltin = shipped.find(row => row.id === component.builtinRowId)
     // Undo the takeover when this bundle owns a row here, and also when the
     // built-in row is still gated while no pipeline row stands beside it

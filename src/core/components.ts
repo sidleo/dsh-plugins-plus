@@ -19,7 +19,7 @@ export interface ComponentDescriptor {
   /** Loader row id of the component's activator, and its key in `config.components`. */
   readonly id: string
   /** Id of the built-in Loader row this component replaces inside a preset. */
-  readonly builtinRowId: string
+  readonly builtinRowId?: string
   /**
    * How the component relates to the built-in row:
    *
@@ -37,9 +37,9 @@ export interface ComponentDescriptor {
    */
   readonly takeover?: 'replace' | 'augment' | 'none'
   /** Id the engine writes for the session-plane row it adds to a preset. */
-  readonly pipelineRowId: string
+  readonly pipelineRowId?: string
   /** Module the session-plane row loads. */
-  readonly pipelineModule: string
+  readonly pipelineModule?: string
   /** Row ids earlier releases used for the same job (rewritten, never duplicated). */
   readonly legacyPipelineRowIds: readonly string[]
   /** Modules earlier releases wrote into those rows. */
@@ -65,6 +65,24 @@ export const COMPONENTS: readonly ComponentDescriptor[] = [
     legacyPipelineRowIds: ['skill-filesystem-plus-pipeline'],
     legacyPipelineModules: ['@sidleo3/skill-filesystem-plus/preset'],
   },
+  {
+    id: 'notify-plus',
+    takeover: 'none',
+    legacyPipelineRowIds: [],
+    legacyPipelineModules: [],
+  },
+  {
+    id: 'browser-cookie-plus',
+    takeover: 'none',
+    legacyPipelineRowIds: [],
+    legacyPipelineModules: [],
+  },
+  {
+    id: 'session-file-copy-plus',
+    takeover: 'none',
+    legacyPipelineRowIds: [],
+    legacyPipelineModules: [],
+  },
 ]
 
 /** @returns the descriptor for one component id, if this bundle ships it. */
@@ -74,5 +92,8 @@ export function componentById(id: string): ComponentDescriptor | undefined {
 
 /** @returns every row id one component owns inside a preset. */
 export function ownedPipelineRowIds(component: ComponentDescriptor): readonly string[] {
-  return [component.pipelineRowId, ...component.legacyPipelineRowIds]
+  return [
+    ...(component.pipelineRowId === undefined ? [] : [component.pipelineRowId]),
+    ...component.legacyPipelineRowIds,
+  ]
 }

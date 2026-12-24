@@ -23,7 +23,7 @@ import type { ConfigEditorLike, PresetComposition } from './core/composition.ts'
 import { readCompositions } from './core/composition.ts'
 import { Config, readSnapshot, type PluginsPlusConfig } from './core/config.ts'
 import { outsideHmrTransaction } from './core/hmr.ts'
-import { buildMigrationSeed } from './core/legacy.ts'
+import { buildMigrationSeed, mergeMigrationComponents } from './core/legacy.ts'
 import { PluginsPlusService } from './core/registry.ts'
 import { registerRoutes } from './core/rpc.ts'
 import { reconcile, type EngineDeps, type ReconcileReport } from './core/takeover.ts'
@@ -31,9 +31,11 @@ import { reconcile, type EngineDeps, type ReconcileReport } from './core/takeove
 export { Config }
 export type { PluginsPlusConfig } from './core/config.ts'
 export {
+  BROWSER_COOKIE_DEFAULTS,
   CORE_DEFAULTS,
   COMPONENT_DEFAULTS,
   effectivePresetSelection,
+  normalizeBrowserConfig,
   normalizeComponents,
   normalizeParentDirs,
   readSnapshot,
@@ -45,7 +47,13 @@ export { mergeRows, planPreset, reconcile } from './core/takeover.ts'
 export type { ComponentIntent, PlanInput, PresetPlan, ReconcileReport } from './core/takeover.ts'
 export { hasBuiltinRow, readCompositions, rowsOf, PRESET_MODULE } from './core/composition.ts'
 export type { ConfigEditorLike, PresetComposition, PresetRow } from './core/composition.ts'
-export { adoptLegacyTakeovers, buildMigrationSeed, listLegacyFiles, readLegacyConfigs } from './core/legacy.ts'
+export {
+  adoptLegacyTakeovers,
+  buildMigrationSeed,
+  listLegacyFiles,
+  mergeMigrationComponents,
+  readLegacyConfigs,
+} from './core/legacy.ts'
 
 /** Bundle package name, as `package.json` publishes it. */
 export const PACKAGE_NAME = '@sidleo3/dsh-plugins-plus'
@@ -60,6 +68,11 @@ const SETTLE_MS = 200
 const CONFIG_DEBOUNCE_MS = 250
 /** Backoff for a pass a busy host refused, in milliseconds. */
 const RETRY_DELAYS_MS = [400, 900, 1800, 3600, 7200]
+
+/** Legacy components covered by the original `legacyImport` marker. */
+const LEGACY_GENERAL_COMPONENTS = ['agent-instructions-plus', 'skill-filesystem-plus'] as const
+/** Legacy components covered by the separate browser-settings marker. */
+const LEGACY_BROWSER_COMPONENTS = ['browser-cookie-plus'] as const
 
 /** Migration outcome, reported through the status route. */
 interface MigrationReport {
@@ -194,7 +207,13 @@ function startEngine(
       try {
         let compositions = await readCompositions(ctx)
         if (!migrated) {
-          const outcome = await migrateOnce(editor, compositions, service.snapshot().legacyImport)
+          const snapshot = service.snapshot()
+          const outcome = await migrateOnce(
+            editor,
+            compositions,
+            snapshot.legacyImport,
+            snapshot.legacyBrowserImport,
+          )
           if (outcome === undefined) {
             // Nothing to import (or no core entry yet): stop asking.
             migrated = true
@@ -285,45 +304,90 @@ function startEngine(
 
 /**
  * Import the standalone plugins' settings and adopt their takeover selection.
- * Runs at most once per profile: the import records itself with a timestamp in
- * this bundle's configuration, and the legacy files are left untouched (they
- * live in the shared DSH home, where another profile may still use them).
+ * Runs at most once per profile and per marker: the original `legacyImport`
+ * covers the two preset components, while `legacyBrowserImport` covers the
+ * browser-cookie settings so a profile that already recorded the former still
+ * imports `~/.dsh/browser-plus/settings.json` once. The legacy files are left
+ * untouched (they live in the shared DSH home, where another profile may still
+ * use them).
  * @param editor - the profile's config editor.
  * @param compositions - presets read before the first pass.
- * @param alreadyImported - the recorded import timestamp, empty when none.
+ * @param legacyImport - recorded timestamp of the original import, empty when none.
+ * @param legacyBrowserImport - recorded timestamp of the browser settings import, empty when none.
  * @returns the migration report, or undefined when there was nothing to do.
  */
 async function migrateOnce(
   editor: ConfigEditorLike,
   compositions: readonly PresetComposition[],
-  alreadyImported: string,
+  legacyImport: string,
+  legacyBrowserImport: string,
 ): Promise<MigrationReport | undefined> {
-  if (alreadyImported.length > 0) return undefined
+  const needGeneral = legacyImport.length === 0
+  const needBrowser = legacyBrowserImport.length === 0
+  if (!needGeneral && !needBrowser) return undefined
   const coreEntry = editor.entries().find(entry => entry.options.name === PACKAGE_NAME)
   if (coreEntry === undefined) return undefined
   const configuration = editor.configuration().find(item => item.entry === coreEntry)
   const currentOverride = configuration?.override ?? {}
-  const seed = buildMigrationSeed({ currentOverride, compositions, components: COMPONENTS })
-  if ((seed.readFiles ?? []).length === 0 && seed.components === undefined) return undefined
+  const generalSeed = needGeneral
+    ? buildMigrationSeed({
+        currentOverride,
+        compositions,
+        components: COMPONENTS,
+        onlyComponentIds: [...LEGACY_GENERAL_COMPONENTS],
+      })
+    : undefined
+  const browserSeed = needBrowser
+    ? buildMigrationSeed({
+        currentOverride,
+        compositions,
+        components: COMPONENTS,
+        onlyComponentIds: [...LEGACY_BROWSER_COMPONENTS],
+        markerField: 'legacyBrowserImport',
+      })
+    : undefined
+  const pending: {
+    readonly markerField: 'legacyImport' | 'legacyBrowserImport'
+    readonly seed: ReturnType<typeof buildMigrationSeed>
+  }[] = []
+  for (const [markerField, seed] of [
+    ['legacyImport', generalSeed],
+    ['legacyBrowserImport', browserSeed],
+  ] as const) {
+    if (seed === undefined) continue
+    if ((seed.readFiles ?? []).length === 0 && seed.components === undefined) continue
+    pending.push({ markerField, seed })
+  }
+  if (pending.length === 0) return undefined
 
-  const notes = [...seed.notes]
+  const notes = pending.flatMap(item => [...item.seed.notes])
+  const mergedComponents: Record<string, Record<string, unknown>> = {}
+  for (const item of pending) {
+    for (const [componentId, values] of Object.entries(item.seed.components ?? {})) {
+      mergedComponents[componentId] = values
+    }
+  }
   const stamp = new Date().toISOString()
   try {
     const entry = coreEntry as Parameters<ConfigEditorLike['edit']>[0]
-    await editor.edit(entry, current => ({
-      ...current,
-      legacyImport: stamp,
-      ...(seed.components === undefined
-        ? {}
-        : { components: { ...((current.components as Record<string, unknown>) ?? {}), ...seed.components } }),
-    }))
+    await editor.edit(entry, current => {
+      const next: Record<string, unknown> = { ...current }
+      for (const item of pending) next[item.markerField] = stamp
+      if (Object.keys(mergedComponents).length > 0) {
+        const currentComponents = (current.components as Record<string, unknown> | undefined) ?? {}
+        next.components = mergeMigrationComponents(currentComponents, [mergedComponents])
+      }
+      return next
+    })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return { at: stamp, notes, error: message }
   }
 
-  for (const path of seed.readFiles ?? []) {
-    notes.push(`已读取 ${path}（原文件保留，确认无用后可自行删除）`)
+  for (const item of pending) {
+    for (const path of item.seed.readFiles ?? []) {
+      notes.push(`已读取 ${path}（原文件保留，确认无用后可自行删除）`)
+    }
   }
   return { at: stamp, notes }
 }
@@ -338,6 +402,7 @@ async function statusOf(ctx: Context, service: PluginsPlusService, state: Bundle
       id: component.id,
       builtinRowId: component.builtinRowId,
       pipelineRowId: component.pipelineRowId,
+      takeover: component.takeover ?? 'replace',
       mounted: service.mountedComponents().has(component.id),
       everMounted: service.everMountedComponents().has(component.id),
     }
@@ -355,11 +420,16 @@ async function statusOf(ctx: Context, service: PluginsPlusService, state: Bundle
     }))
     const perComponent: Record<string, { applicable: boolean; pipeline: boolean; builtinDisabled: boolean }> = {}
     for (const component of COMPONENTS) {
+      // Components without a preset counterpart are global: they neither
+      // replace a built-in row nor gain a pipeline row in any preset.
+      if (component.builtinRowId === undefined) continue
       const shippedRows = composition.inheritedRows.length > 0 ? composition.inheritedRows : composition.rows
       perComponent[component.id] = {
         applicable: shippedRows.some(row => row.id === component.builtinRowId),
         pipeline: composition.rows.some(
-          row => row.id === component.pipelineRowId || component.legacyPipelineModules.includes(String(row.name)),
+          row =>
+            (component.pipelineRowId !== undefined && row.id === component.pipelineRowId)
+            || component.legacyPipelineModules.includes(String(row.name)),
         ),
         builtinDisabled: composition.rows.some(row => row.id === component.builtinRowId && row.disabled === true),
       }

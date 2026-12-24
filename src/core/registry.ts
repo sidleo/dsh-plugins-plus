@@ -14,6 +14,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type {
   AgentInstructionsConfig,
+  BrowserCookieConfig,
   ComponentsConfig,
   EffectivePresetSelection,
   PluginsPlusConfig,
@@ -134,6 +135,11 @@ export class PluginsPlusService extends Service {
     // unusable parent-dir list.
     const config = this.snapshot().components['skill-filesystem-plus']
     return { ...config, parentDirs: normalizeParentDirs(config.parentDirs) }
+  }
+
+  /** @returns the browser-cookie bridge settings in force. */
+  browserConfig(): BrowserCookieConfig {
+    return this.snapshot().components['browser-cookie-plus']
   }
 
   /**

@@ -698,7 +698,18 @@ async function main() {
     assert(componentReports.httpStatus === 200, `HTTP ${componentReports.httpStatus}`, componentReports.text)
     assert(/application\/json/.test(componentReports.contentType ?? ''), `content-type=${componentReports.contentType}`)
     const body = componentReports.json
-    assert(Array.isArray(body?.components) && body.components.length === 2, `components=${oneLine(JSON.stringify(body?.components), 200)}`)
+    const expectedComponents = [
+      'agent-instructions-plus',
+      'skill-filesystem-plus',
+      'notify-plus',
+      'browser-cookie-plus',
+      'session-file-copy-plus',
+    ]
+    const listed = Array.isArray(body?.components) ? body.components.map(component => component.id) : []
+    assert(
+      expectedComponents.every(id => listed.includes(id)),
+      `components=${oneLine(JSON.stringify(body?.components), 200)}`,
+    )
     assert(Array.isArray(body?.presets) && body.presets.length > 0, `presets=${oneLine(JSON.stringify(body?.presets), 200)}`)
     const target = body.presets.find(preset => preset.id === PRESET)
     assert(target !== undefined, `preset ${PRESET} not in status.presets`, oneLine(JSON.stringify(body.presets.map(p => p.id)), 200))

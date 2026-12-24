@@ -1,14 +1,17 @@
 # @sidleo3/dsh-plugins-plus
 
-一个 DSH bundle，内含**多个可单独开关的组件**，每个组件替代一个内置插件并按 **agent 预设**生效。配置页在 **DSH 设置**里。
+一个 DSH bundle，内含**多个可单独开关的组件**：既有按 **agent 预设**替代内置插件的组件，也有三个全局配套功能。配置页在 **DSH 设置**里。
 
 | 组件（Loader 行 id） | 替代的内置行 | 作用 |
 |---|---|---|
 | `dsh-plugins-plus` | — | 核心行：唯一持有配置 schema、接管引擎、只读状态接口 |
 | `agent-instructions-plus` | `agent-instructions` | AGENTS.md 注入：四层扫描（cwd / 项目 / 逐级上级 / 全局）+ 可编辑文件名与预算 |
 | `skill-filesystem-plus` | `skill-filesystem` | 技能发现（全局增量）：内置保留并优先，只补内置未覆盖的根（可编辑上级目录名），无需选择预设 |
+| `notify-plus` | —（全局） | 系统通知：一轮对话结束、模型要求你回答、工具调用等你确认时发通知；页面开着时可点击跳回对应会话，无页面订阅时退回系统命令 |
+| `browser-cookie-plus` | —（全局） | 把本机 Chrome / Edge 的登录 Cookie 通过本机 CDP 调试桥写入 DSH 内置浏览器；在「设置 → 浏览器 Cookie 同步」配置来源、共享范围、查看桥接状态并手动同步/注入 |
+| `session-file-copy-plus` | —（全局） | 仅桌面端：在会话文件链接右键或交付文件卡片点复制按钮，把文件本体放进系统剪贴板 |
 
-组件命名规则：**官方行 id + `-plus`**。以后新增组件 = 加一个 `exports`、加一行 `cordis.patch.yml`、加一处 schema、加一处 UI，无需新包、无需再装。
+替代内置插件的组件行遵循**官方行 id + `-plus`**；三个全局功能按功能名加 `-plus`。以后新增组件 = 加一个 `exports`、加一行 `cordis.patch.yml`、加一处 schema、加一处 UI，无需新包、无需再装。
 
 ---
 
@@ -22,7 +25,7 @@ dsh plugin --profile <profile> add @sidleo3/dsh-plugins-plus
 dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 ```
 
-装完**重启 DSH**。安装本身零改动：三个组件行里只有核心行默认开启，两个组件行默认 `disabled: true`。
+装完**重启 DSH**。安装本身零改动：六个行里只有核心行默认开启，五个组件行默认 `disabled: true`。
 
 ## 启用组件（按需）
 
@@ -30,6 +33,9 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 
 - 打开 `skill-filesystem-plus` → 组件行直接向全局技能注册表注册 provider，**所有预设与所有会话**都使用本插件的技能根；不动任何预设（早期版本插在预设里的行会被引擎清掉）。内置 `skill-filesystem` 继续负责它的标准根，同名技能仍由内置优先；
 - 关掉它 → provider 卸载，技能目录回到内置；预设组合不发生变化。
+- 打开 `notify-plus` → Host 开始监听会话结束、提问、审批事件并开启 WebSocket 通道；浏览器半在组件行挂载期间连接通道并弹可点击的页面通知。没有页面订阅时退回 `osascript` / `notify-send`。
+- 打开 `browser-cookie-plus` → 开始读取 Cookie、自动注入循环、注册 `browser_plus` agent 工具与 `/api/dsh-plugins-plus/browser/{state,action}`；设置里同时出现「浏览器 Cookie 同步」分区。
+- 打开 `session-file-copy-plus` → 桌面端出现文件链接右键「复制文件本体」和交付文件卡片复制按钮；浏览器半检查 `dshDesktop`，普通网页端不显示。
 
 ## 配置（设置 → DSH Plus）
 
@@ -45,6 +51,14 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 
 - **全局配置**：接管哪些 agent 预设（勾选 / 全部 / 不接管）。所有组件默认继承它。
 - **每个组件卡片**：生效范围（继承全局 / 单独指定）、组件参数（扫描层、上级目录、文件名、字节预算…）、当前每个预设的接管状态。
+
+浏览器 Cookie 同步有独立设置分区 **设置 → 浏览器 Cookie 同步**（也可从组件行的「配置」进入），读写的仍是核心行的 `components['browser-cookie-plus']`：来源浏览器 / profile、共享范围、自动注入 / 自动桥接 / 注入后刷新、检查间隔，以及桥接状态与「立即同步并注入 / 仅注入 / 重新扫描」操作。
+
+并入功能的接口都在本 bundle 前缀下：
+
+- 系统通知：`GET /api/dsh-plugins-plus/notify/status`、WebSocket `/api/dsh-plugins-plus/notify/socket`
+- 浏览器 Cookie：`GET /api/dsh-plugins-plus/browser/state`、`POST /api/dsh-plugins-plus/browser/action`
+- 会话文件复制：`POST /api/dsh-plugins-plus/session-file-copy/copy`（bundle 认证范围内）
 
 页面底部只有一个 **运行日志** 入口：点击后在**页面内浮层**里显示接管引擎的运行记录（当前生效配置与组件状态、迁移结果、最近 20 次接管的原因/写入/失败/提示），不占配置页面、也不开新标签（DSH 桌面端拒绝 `window.open`）；同样的文本可以直接 `GET /api/dsh-plugins-plus/log`。
 
@@ -67,20 +81,23 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 | 技能根 | 固定（`<项目根>/.dsh|.agents`、`~/.dsh|.agents`） | 全局增量：内置保留并优先，本插件扫内置未覆盖的根（上级目录名可增删改 + 排序） |
 | 配置位置 | 各自 JSON 文件 | DSH 设置（profile patch） |
 
-## 从旧的两个插件迁移
+## 从旧插件迁移
 
-旧包：`@sidleo3/agent-instructions-plus`、`@sidleo3/skill-filesystem-plus`。
+旧包：`@sidleo3/agent-instructions-plus`、`@sidleo3/skill-filesystem-plus`、`@sidleo3/dsh-notify`、`@sidleo3/dsh-browser-plus`、`@local/session-file-copy`（按 profile 里实际装过的删除）。
 
 ```bash
 dsh plugin --profile <profile> add @sidleo3/dsh-plugins-plus
 dsh plugin --profile <profile> remove @sidleo3/agent-instructions-plus
 dsh plugin --profile <profile> remove @sidleo3/skill-filesystem-plus
+dsh plugin --profile <profile> remove @sidleo3/dsh-notify
+dsh plugin --profile <profile> remove @sidleo3/dsh-browser-plus
+dsh plugin --profile <profile> remove @local/session-file-copy
 # 重启 DSH
 ```
 
-重启后引擎自动做两件事（各一次，记录在配置的 `legacyImport` 时间戳里）：
+重启后引擎自动做两件事（各一次；两个预设组件记录在 `legacyImport`，浏览器设置单独记录在 `legacyBrowserImport`，已记过旧迁移的 profile 仍会导入一次 `~/.dsh/browser-plus/settings.json`）：
 
-1. 把 `~/.dsh/dsh-instruction-scan.json`、`~/.dsh/dsh-skill-filesystem-plus.json` 里**尚未在 profile 中声明**的字段导入到 `components.*`；
+1. 把 `~/.dsh/dsh-instruction-scan.json`、`~/.dsh/dsh-skill-filesystem-plus.json`、`~/.dsh/browser-plus/settings.json` 里**尚未在 profile 中声明**的字段导入到 `components.*`；
 2. 把旧 wizard 已接管的预设，沿用为该组件的预设选择（`useGlobalPresets: false` + 勾选清单）。
 3. 旧的 pipeline 行（`*-plus-pipeline` 与旧模块名）会被就地改写成新模块名，不会重复。
 
@@ -90,6 +107,8 @@ dsh plugin --profile <profile> remove @sidleo3/skill-filesystem-plus
 
 | DSH 版本 | 状态 |
 |---|---|
+| `0.4.0-alpha.1` | ✅ 已实测：0.4.0-alpha.1 类型校验、隔离 profile link 安装、三个并入组件挂载/卸载、运行中的桌面 profile 以本地 link 热安装成功、旧独立 bundle 已停用、`browser_plus` 状态查询与 Cookie 同步在线 |
+| `0.3.0-rc.4` | ✅ 已实测：按 0.3.0-rc.4 类型校验、link 安装、bundle 加载、三个并入组件挂载/卸载、浏览器设置写入、功能路由在线 |
 | `0.3.0-rc.1` | ✅ 已实测：安装闸门（DSH 自己的 `evaluatePluginCompatibility`）、bundle 加载、设置命名空间在线、真实 `0.3.0-rc.1` 上的接管写盘与释放、`presets[].broken` 为空 |
 | `0.2.0-rc.2` – `0.2.2-rc.5` | ✅ 已按 `0.2.0-rc.2` 类型校验；安装闸门通过 |
 | `0.2.0-rc.1` | ✅ 已实测：安装闸门、bundle 加载、真实链路 E2E（安装 → 接管 → 释放 → 清理）、客户端模块图 |
@@ -107,8 +126,8 @@ DSH 对名字以 `@deepseek-ai/dsh` 开头的 `peerDependencies` 有硬性兼容
 pnpm install --ignore-scripts
 pnpm resolve-types     # 从正在运行的 DSH 安装解析 @deepseek-ai/* 类型（.dsh-types/，gitignore）
 pnpm typecheck         # 期望 0 错误
-pnpm build             # tsdown → lib/{index,agent-instructions,skill-filesystem,*-preset,client}.js
-pnpm smoke             # 28 项检查：schema / 继承 / 接管规划 / 迁移 / client 契约
+pnpm build             # tsdown → lib/{index,agent-instructions,skill-filesystem,notify-plus,browser-cookie-plus,session-file-copy-plus,*-preset,client}.js
+pnpm smoke             # 55 项检查：schema / 全局功能组件 / 继承 / 接管规划 / 迁移 / client 契约 / 并入组件语义
 ```
 
 改完代码要立即看效果：

@@ -14,9 +14,15 @@
 #                                  sections), takeover engine, read-only status RPC
 #   agent-instructions-plus component: replaces the built-in `agent-instructions` per preset
 #   skill-filesystem-plus   component: replaces the built-in `skill-filesystem` per preset
+#   notify-plus             component: system notifications on turn end / questions / approvals
+#   browser-cookie-plus     component: mirrors Chrome/Edge cookies into the built-in browser
+#   session-file-copy-plus  component: copies a session file itself to the desktop clipboard
 #
-# Component row ids follow the rule "<built-in row id>-plus"; a new component adds
-# one row here plus its exports in package.json — nothing else in the profile changes.
+# Preset-replacing component row ids follow the rule "<built-in row id>-plus".
+# The three global components (notify-plus, browser-cookie-plus,
+# session-file-copy-plus) do not replace a preset row and are named after their
+# feature. A new component adds one row here plus its exports in package.json —
+# nothing else in the profile changes.
 - insert:
     - id: dsh-plugins-plus
       name: '@sidleo3/dsh-plugins-plus'
@@ -27,4 +33,16 @@
 
     - id: skill-filesystem-plus
       name: '@sidleo3/dsh-plugins-plus/skill-filesystem'
+      disabled: true
+
+    - id: notify-plus
+      name: '@sidleo3/dsh-plugins-plus/notify-plus'
+      disabled: true
+
+    - id: browser-cookie-plus
+      name: '@sidleo3/dsh-plugins-plus/browser-cookie-plus'
+      disabled: true
+
+    - id: session-file-copy-plus
+      name: '@sidleo3/dsh-plugins-plus/session-file-copy-plus'
       disabled: true

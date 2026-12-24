@@ -2,15 +2,18 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
-One DeepSeek Harness (DSH) bundle that ships **independently switchable components**, each replacing a built-in plugin per **agent preset**. Configuration lives in **DSH Settings**.
+One DeepSeek Harness (DSH) bundle that ships **independently switchable components**: built-in plugin replacements per **agent preset**, plus three global companion features. Configuration lives in **DSH Settings**.
 
 | Component (Loader row id) | Replaces | What it does |
 |---|---|---|
 | `dsh-plugins-plus` | — | Core row: owns the single configuration schema, the takeover engine, and the read-only status API |
 | `agent-instructions-plus` | `agent-instructions` | AGENTS.md injection: four scan layers (cwd / project / every ancestor / global) with editable file names and budgets |
 | `skill-filesystem-plus` | `skill-filesystem` | Skill discovery (global augment): the built-in stays in charge and wins collisions, this bundle adds the roots it does not scan — no preset selection needed |
+| `notify-plus` | — (global) | System notifications when a turn ends, the model asks you to answer, or a tool call waits for approval; clicking jumps back to the session |
+| `browser-cookie-plus` | — (global) | Mirrors Chrome / Edge login cookies into the DSH built-in browser through a local CDP debugging bridge; settings, bridge status and manual inject live in Settings → Browser cookie sync |
+| `session-file-copy-plus` | — (global) | Desktop only: right-click a session file link or use the delivered-file card button to put the file itself on the system clipboard |
 
-Component naming rule: **built-in row id + `-plus`**. Adding a component later means one more export, one more `cordis.patch.yml` row, one schema section and one UI section — no new package, nothing to install twice.
+Preset-replacing components follow the naming rule **built-in row id + `-plus`**; the three global features use their feature names plus `-plus`. Adding a component later means one more export, one more `cordis.patch.yml` row, one schema section and one UI section — no new package, nothing to install twice.
 
 ---
 
@@ -24,7 +27,7 @@ dsh plugin --profile <profile> add @sidleo3/dsh-plugins-plus
 dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 ```
 
-Restart DSH afterwards. Installation itself changes nothing: only the core row is enabled by default, both component rows ship `disabled: true`.
+Restart DSH afterwards. Installation itself changes nothing: only the core row is enabled by default, all five component rows ship `disabled: true`.
 
 ## Switch components on
 
@@ -32,6 +35,9 @@ Sidebar **Plugins** → the `DSH Plugins Plus` card → flip the row switch of t
 
 - Turning `skill-filesystem-plus` on registers the provider into the global skill registry: **every preset and every session** sees this bundle's skill roots, and no preset is touched (rows earlier releases inserted are cleaned up by the engine). The built-in `skill-filesystem` keeps its standard roots and still wins name collisions.
 - Turning it off unloads the provider; the catalog falls back to the built-in and preset compositions stay unchanged.
+- Turning `notify-plus` on starts the Host notification listeners and WebSocket channel; the browser half connects and shows clickable Web Notifications while the component row is mounted. Without a subscribed page the Host falls back to `osascript` / `notify-send`.
+- Turning `browser-cookie-plus` on starts cookie reading, the CDP bridge auto-injection loop, the `browser_plus` agent tool and `/api/dsh-plugins-plus/browser/{state,action}`. Its settings page also appears in Settings as **浏览器 Cookie 同步** / Browser cookie sync.
+- Turning `session-file-copy-plus` on adds the desktop context-menu item and delivered-file copy button. The browser half checks `dshDesktop`, so ordinary web pages do not show the entry.
 
 ## Configure (Settings → DSH Plus)
 
@@ -44,6 +50,14 @@ One page, three entry points, the same UI:
 | Sidebar **Plugins** → a component row's **Configure** | `plugins.row.config`, keyed `<package>#<row id>` |
 
 The page offers a **global** preset selection every component inherits, one card per component (inherit the global selection or pick its own, plus that component's parameters), and the live takeover state of every preset. The page carries no log: a **run log** opener at its foot shows the engine's record (effective configuration and component state, migration outcome, the last 20 passes with their reasons, writes, failures and notes) in an in-page overlay — never in a new tab, because the Desktop shell denies `window.open`. The same text answers `GET /api/dsh-plugins-plus/log`.
+
+The browser cookie component has its own settings section, **Settings → 浏览器 Cookie 同步** (also reachable from its component row's Configure control). It edits `components['browser-cookie-plus']` through the same core config form: browser/profile, shared scope, auto-inject / auto-bridge / reload switches, refresh interval, plus bridge status and manual sync / inject actions.
+
+The merged feature endpoints live under the bundle API prefix:
+
+- notifications: `GET /api/dsh-plugins-plus/notify/status` and WebSocket `/api/dsh-plugins-plus/notify/socket`
+- browser cookies: `GET /api/dsh-plugins-plus/browser/state` and `POST /api/dsh-plugins-plus/browser/action`
+- session file copy: `POST /api/dsh-plugins-plus/session-file-copy/copy` (bundle-authenticated)
 
 Writes go through DSH's own pipeline (`ctx.configForms` → settings → config editor → the profile's `cordis.patch.yml`):
 
@@ -64,20 +78,23 @@ Writes go through DSH's own pipeline (`ctx.configForms` → settings → config 
 | Skill roots | fixed (`<projectRoot>/.dsh|.agents`, `~/.dsh|.agents`) | globally augmented: the built-in stays and wins, this bundle scans the roots it does not cover (parent names add/edit/remove/reorder) |
 | Configuration | a JSON file per plugin | DSH Settings (profile patch) |
 
-## Migrating from the two standalone plugins
+## Migrating from the standalone plugins
 
-The old packages are `@sidleo3/agent-instructions-plus` and `@sidleo3/skill-filesystem-plus`.
+The old packages are `@sidleo3/agent-instructions-plus`, `@sidleo3/skill-filesystem-plus`, `@sidleo3/dsh-notify`, `@sidleo3/dsh-browser-plus` and `@local/session-file-copy` (remove whichever ones your profile installs).
 
 ```bash
 dsh plugin --profile <profile> add @sidleo3/dsh-plugins-plus
 dsh plugin --profile <profile> remove @sidleo3/agent-instructions-plus
 dsh plugin --profile <profile> remove @sidleo3/skill-filesystem-plus
+dsh plugin --profile <profile> remove @sidleo3/dsh-notify
+dsh plugin --profile <profile> remove @sidleo3/dsh-browser-plus
+dsh plugin --profile <profile> remove @local/session-file-copy
 # restart DSH
 ```
 
-On the next start the engine performs these steps once, recording the import as a `legacyImport` timestamp in its own configuration:
+On the next start the engine performs these steps once, recording each import in its own configuration as a `legacyImport` timestamp (preset components) or `legacyBrowserImport` (browser cookie settings; so profiles that already recorded the older import still pick up `~/.dsh/browser-plus/settings.json` once):
 
-1. fields from `~/.dsh/dsh-instruction-scan.json` and `~/.dsh/dsh-skill-filesystem-plus.json` that the profile does not declare yet are imported into `components.*`;
+1. fields from `~/.dsh/dsh-instruction-scan.json`, `~/.dsh/dsh-skill-filesystem-plus.json` and `~/.dsh/browser-plus/settings.json` that the profile does not declare yet are imported into `components.*`;
 2. presets the old wizards had already taken over are adopted as that component's preset selection (`useGlobalPresets: false` plus the list);
 3. earlier releases' pipeline rows (`*-plus-pipeline` and their old module names) are rewritten in place, never duplicated.
 
@@ -87,6 +104,8 @@ On the next start the engine performs these steps once, recording the import as 
 
 | DSH version | Status |
 |---|---|
+| `0.4.0-alpha.1` | ✅ verified: 0.4.0-alpha.1 typecheck, isolated-profile link install + all three merged components mount/unmount, successful live install into the running desktop profile as a local link, old standalone bundles disabled, `browser_plus` status and cookie sync live |
+| `0.3.0-rc.4` | ✅ verified: 0.3.0-rc.4 typecheck, link install, bundle load, all three merged components mount/unmount, browser settings mutate, feature routes live |
 | `0.3.0-rc.1` | ✅ verified: install gate (DSH's own `evaluatePluginCompatibility`), bundle load, settings namespace live, takeover write + release on a real `0.3.0-rc.1` runtime, `presets[].broken` empty |
 | `0.2.0-rc.2` – `0.2.2-rc.5` | ✅ typechecked against `0.2.0-rc.2`; install gate passes |
 | `0.2.0-rc.1` | ✅ verified: install gate, bundle load, real-link E2E (install → takeover → release → cleanup), client module graph |
@@ -104,8 +123,8 @@ Everything version-sensitive is kept in `src/core/` (`composition.ts`, `takeover
 pnpm install --ignore-scripts
 pnpm resolve-types     # resolve @deepseek-ai/* types from the RUNNING DSH install (.dsh-types/, gitignored)
 pnpm typecheck         # expect 0 errors
-pnpm build             # tsdown → lib/{index,agent-instructions,skill-filesystem,*-preset,client}.js
-pnpm smoke             # 28 checks: schema, inheritance, takeover planning, migration, client contract
+pnpm build             # tsdown → lib/{index,agent-instructions,skill-filesystem,notify-plus,browser-cookie-plus,session-file-copy-plus,*-preset,client}.js
+pnpm smoke             # 55 checks: schema, global feature components, inheritance, takeover planning, migration, client contract, merged semantics
 ```
 
 Release checklist:

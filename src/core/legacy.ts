@@ -29,6 +29,7 @@ import type { PresetComposition, PresetRow } from './composition.ts'
 const LEGACY_CONFIG_FILES: Record<string, readonly string[]> = {
   'agent-instructions-plus': ['dsh-instruction-scan.json'],
   'skill-filesystem-plus': ['dsh-skill-filesystem-plus.json', 'dsh-skill-scan.json'],
+  'browser-cookie-plus': ['browser-plus/settings.json'],
 }
 
 /** The old packages' fields that map onto this bundle's component sections. */
@@ -45,6 +46,17 @@ const LEGACY_FIELDS = [
   'maxBytes',
   'maxSourceBytes',
   'parentDirs',
+  'browser',
+  'profile',
+  'scope',
+  'domains',
+  'autoInject',
+  'autoBridge',
+  'includeSessionCookies',
+  'cdpPort',
+  'userDataDir',
+  'reloadAfterInject',
+  'refreshSeconds',
 ] as const
 
 /** @returns the DSH home directory the old hosts wrote into. */
@@ -142,26 +154,59 @@ export interface MigrationSeed {
 }
 
 /**
+ * Deep-merge seeded component sections into the profile's current components.
+ * Seeds carry only the fields the profile does not declare yet; a plain
+ * top-level spread would drop the profile's existing fields inside the same
+ * component section.
+ * @param current - current `components` subtree from the config editor.
+ * @param seeds - one or more seeds' `components` records.
+ * @returns the merged `components` subtree.
+ */
+export function mergeMigrationComponents(
+  current: Record<string, unknown>,
+  seeds: readonly Record<string, Record<string, unknown>>[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...current }
+  for (const seed of seeds) {
+    for (const [componentId, values] of Object.entries(seed)) {
+      const existing = out[componentId]
+      const base =
+        existing !== null && typeof existing === 'object' && !Array.isArray(existing)
+          ? (existing as Record<string, unknown>)
+          : {}
+      out[componentId] = { ...base, ...values }
+    }
+  }
+  return out
+}
+
+/**
  * Build the seed for one migration pass.
  *
  * @param options.currentOverride - the core row's profile override, the record of what the user already configured.
  * @param options.compositions - presets read from the config editor.
  * @param options.components - components this bundle ships.
+ * @param options.onlyComponentIds - restrict the import to these legacy components (default: all).
+ * @param options.markerField - configuration field recording this import (default `legacyImport`).
  * @returns the seed; empty when there is nothing to migrate.
  */
 export function buildMigrationSeed(options: {
   readonly currentOverride: Record<string, unknown>
   readonly compositions: readonly PresetComposition[]
   readonly components: readonly ComponentDescriptor[]
+  readonly onlyComponentIds?: readonly string[]
+  readonly markerField?: 'legacyImport' | 'legacyBrowserImport'
 }): MigrationSeed {
   const notes: string[] = []
+  const markerField = options.markerField ?? 'legacyImport'
   // The timestamp double as the "already imported" record, so a second pass
   // cannot resurrect a value the user cleared in the meantime.
-  if (typeof options.currentOverride.legacyImport === 'string' && options.currentOverride.legacyImport.length > 0) {
+  if (typeof options.currentOverride[markerField] === 'string' && String(options.currentOverride[markerField]).length > 0) {
     return { notes }
   }
   const currentComponents = (options.currentOverride.components ?? {}) as Record<string, Record<string, unknown>>
-  const files = readLegacyConfigs()
+  const only = options.onlyComponentIds
+  const files = readLegacyConfigs().filter(file => only === undefined || only.includes(file.componentId))
   const components: Record<string, Record<string, unknown>> = {}
 
   for (const file of files) {
@@ -180,7 +225,9 @@ export function buildMigrationSeed(options: {
 
   // Preset selection: adopt a legacy takeover only when the user has not
   // chosen a selection for that component yet.
-  const adopted = adoptLegacyTakeovers(options.compositions, options.components)
+  const relevantComponents =
+    only === undefined ? options.components : options.components.filter(component => only.includes(component.id))
+  const adopted = adoptLegacyTakeovers(options.compositions, relevantComponents)
   const adoptedPresets: Record<string, string[]> = {}
   const hasGlobalSelection = 'presets' in options.currentOverride || 'presetsMode' in options.currentOverride
   for (const [componentId, presetIds] of Object.entries(adopted)) {

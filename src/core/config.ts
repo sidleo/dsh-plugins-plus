@@ -92,10 +92,52 @@ export interface SkillFilesystemConfig {
   readonly parentDirs: readonly { readonly name: string }[]
 }
 
+/** Browser choice for the cookie bridge; `auto` prefers Edge, then Chrome. */
+export type BrowserChoice = 'auto' | 'edge' | 'chrome'
+
+/** Shared-cookie scope of the browser cookie bridge. */
+export type BrowserCookieScope = 'all' | 'allowlist'
+
+/**
+ * browser-cookie-plus settings: which user browser cookies are mirrored into
+ * the built-in browser. These live in the core row's schema like every other
+ * component setting; the component reads them through the bundle service.
+ */
+export interface BrowserCookieConfig {
+  /** Browser to read cookies from; `auto` prefers Edge, then Chrome. */
+  readonly browser: BrowserChoice
+  /** Browser profile directory name; empty means `Default`. */
+  readonly profile: string
+  /** Share every cookie or only those matching the allowlist. */
+  readonly scope: BrowserCookieScope
+  /** Domain suffixes allowed when `scope` is `allowlist`. */
+  readonly domains: readonly string[]
+  /** Poll for new built-in browser webviews and inject cookies automatically. */
+  readonly autoInject: boolean
+  /** Relaunch the desktop app with a debugging port when it started without one. */
+  readonly autoBridge: boolean
+  /** Include session cookies (expires <= 0). */
+  readonly includeSessionCookies: boolean
+  /** CDP port override; 0 discovers it automatically. */
+  readonly cdpPort: number
+  /** Electron userDataDir override; empty discovers it automatically. */
+  readonly userDataDir: string
+  /** Reload the page after the first injection once it has finished loading. */
+  readonly reloadAfterInject: boolean
+  /** Minimum seconds between cookie database reads during auto-injection. */
+  readonly refreshSeconds: number
+}
+
+/** notify-plus and session-file-copy-plus have no settings of their own. */
+export type StatelessComponentConfig = Readonly<Record<string, never>>
+
 /** Every component's settings, keyed by component id. */
 export interface ComponentsConfig {
   'agent-instructions-plus': AgentInstructionsConfig
   'skill-filesystem-plus': SkillFilesystemConfig
+  'notify-plus': StatelessComponentConfig
+  'browser-cookie-plus': BrowserCookieConfig
+  'session-file-copy-plus': StatelessComponentConfig
 }
 
 /** The core row's configuration as the Loader resolves it. */
@@ -113,6 +155,12 @@ export interface PluginsPlusConfig {
    * value the user has since cleared.
    */
   readonly legacyImport: VolatileRef<string>
+  /**
+   * Timestamp of the one-shot browser-cookie legacy settings import. Separate
+   * from `legacyImport` so profiles that already recorded the older migration
+   * still import `~/.dsh/browser-plus/settings.json` once.
+   */
+  readonly legacyBrowserImport: VolatileRef<string>
 }
 
 const DEFAULT_INSTRUCTION_FILE_CANDIDATES = ['AGENTS.md', 'CLAUDE.md']
@@ -122,6 +170,21 @@ const DEFAULT_PARENT_DIRS = [{ name: '.dsh' }, { name: '.agents' }]
 const DEFAULT_MAX_BYTES = 65536
 const DEFAULT_MAX_SOURCE_BYTES = 1048576
 const DEFAULT_AGENTS_HOME = '~/.agents'
+
+/** Defaults for browser-cookie-plus, used for display, normalization and migration. */
+export const BROWSER_COOKIE_DEFAULTS: BrowserCookieConfig = {
+  browser: 'auto',
+  profile: '',
+  scope: 'all',
+  domains: [],
+  autoInject: true,
+  autoBridge: true,
+  includeSessionCookies: true,
+  cdpPort: 0,
+  userDataDir: '',
+  reloadAfterInject: true,
+  refreshSeconds: 60,
+}
 
 /** Defaults for one component section, used for display and normalization. */
 export const COMPONENT_DEFAULTS: ComponentsConfig = {
@@ -148,6 +211,9 @@ export const COMPONENT_DEFAULTS: ComponentsConfig = {
     scanGlobal: true,
     parentDirs: DEFAULT_PARENT_DIRS,
   },
+  'notify-plus': {},
+  'browser-cookie-plus': BROWSER_COOKIE_DEFAULTS,
+  'session-file-copy-plus': {},
 }
 
 /** Global defaults for the core row. */
@@ -176,6 +242,7 @@ export const Config = z.object({
   presetsMode: presetsModeField().volatile(),
   presets: z.array(z.string()).default([]).volatile(),
   legacyImport: z.string().default('').hidden().volatile(),
+  legacyBrowserImport: z.string().default('').hidden().volatile(),
   components: z
     .object({
       'agent-instructions-plus': z.object({
@@ -199,6 +266,21 @@ export const Config = z.object({
         scanGlobal: z.boolean().default(true),
         parentDirs: z.array(z.object({ name: z.string() })).default([...DEFAULT_PARENT_DIRS]),
       }),
+      'notify-plus': z.object({}),
+      'browser-cookie-plus': z.object({
+        browser: z.union([z.const('auto'), z.const('edge'), z.const('chrome')]).default('auto'),
+        profile: z.string().default(''),
+        scope: z.union([z.const('all'), z.const('allowlist')]).default('all'),
+        domains: z.array(z.string()).default([]),
+        autoInject: z.boolean().default(true),
+        autoBridge: z.boolean().default(true),
+        includeSessionCookies: z.boolean().default(true),
+        cdpPort: z.number().default(0),
+        userDataDir: z.string().default(''),
+        reloadAfterInject: z.boolean().default(true),
+        refreshSeconds: z.number().default(60),
+      }),
+      'session-file-copy-plus': z.object({}),
     })
     .volatile(),
 }) as unknown as z<PluginsPlusConfig>
@@ -242,6 +324,8 @@ export interface PluginsPlusSnapshot {
   components: ComponentsConfig
   /** Timestamp of the standalone-plugin import, empty when it has not run. */
   legacyImport: string
+  /** Timestamp of the browser-cookie legacy settings import, empty when it has not run. */
+  legacyBrowserImport: string
 }
 
 /**
@@ -256,6 +340,7 @@ export function readSnapshot(config: PluginsPlusConfig | undefined): PluginsPlus
       presets: [],
       components: COMPONENT_DEFAULTS,
       legacyImport: '',
+      legacyBrowserImport: '',
     }
   }
   return {
@@ -263,6 +348,7 @@ export function readSnapshot(config: PluginsPlusConfig | undefined): PluginsPlus
     presets: normalizePresetList(readConfigValue(config.presets, CORE_DEFAULTS.presets)),
     components: normalizeComponents(readConfigValue(config.components, COMPONENT_DEFAULTS)),
     legacyImport: readConfigValue(config.legacyImport, ''),
+    legacyBrowserImport: readConfigValue(config.legacyBrowserImport, ''),
   }
 }
 
@@ -323,6 +409,53 @@ function normalizeScanLayers(source: {
   }
 }
 
+/** Normalize a hand-edited browser-cookie setting section. */
+export function normalizeBrowserConfig(value: unknown): BrowserCookieConfig {
+  const source = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
+  const defaults = BROWSER_COOKIE_DEFAULTS
+  const browser: BrowserChoice =
+    source.browser === 'edge' || source.browser === 'chrome' ? source.browser : 'auto'
+  const scope: BrowserCookieScope = source.scope === 'allowlist' ? 'allowlist' : 'all'
+  const rawDomains = Array.isArray(source.domains)
+    ? source.domains
+    : typeof source.domains === 'string'
+      ? source.domains.split(/\s+/)
+      : []
+  const domains: string[] = []
+  for (const entry of rawDomains) {
+    if (typeof entry !== 'string') continue
+    const domain = entry.trim().toLowerCase()
+    if (domain.length === 0 || domain.length > 253) continue
+    if (!/^\.?[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(domain)) continue
+    if (!domains.includes(domain)) domains.push(domain)
+    if (domains.length >= 200) break
+  }
+  const cdpPort =
+    typeof source.cdpPort === 'number' && Number.isInteger(source.cdpPort) && source.cdpPort >= 0 && source.cdpPort <= 65535
+      ? source.cdpPort
+      : defaults.cdpPort
+  const refreshSeconds =
+    typeof source.refreshSeconds === 'number' &&
+    Number.isInteger(source.refreshSeconds) &&
+    source.refreshSeconds >= 10 &&
+    source.refreshSeconds <= 3600
+      ? source.refreshSeconds
+      : defaults.refreshSeconds
+  return {
+    browser,
+    profile: typeof source.profile === 'string' ? source.profile.trim() : '',
+    scope,
+    domains,
+    autoInject: source.autoInject !== false,
+    autoBridge: source.autoBridge !== false,
+    includeSessionCookies: source.includeSessionCookies !== false,
+    cdpPort,
+    userDataDir: typeof source.userDataDir === 'string' ? source.userDataDir.trim() : '',
+    reloadAfterInject: source.reloadAfterInject !== false,
+    refreshSeconds,
+  }
+}
+
 /**
  * Normalize the component subtree against its defaults.
  * @param value - raw subtree (plain or resolved).
@@ -332,6 +465,7 @@ export function normalizeComponents(value: unknown): ComponentsConfig {
   const source = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
   const instructions = (source['agent-instructions-plus'] ?? {}) as Record<string, unknown>
   const skills = (source['skill-filesystem-plus'] ?? {}) as Record<string, unknown>
+  const browser = source['browser-cookie-plus']
   const instructionDefaults = COMPONENT_DEFAULTS['agent-instructions-plus']
   const skillDefaults = COMPONENT_DEFAULTS['skill-filesystem-plus']
 
@@ -365,6 +499,9 @@ export function normalizeComponents(value: unknown): ComponentsConfig {
       ...normalizeScanLayers(skills),
       parentDirs: normalizeParentDirs(skills.parentDirs, skillDefaults.parentDirs),
     },
+    'notify-plus': {},
+    'browser-cookie-plus': normalizeBrowserConfig(browser),
+    'session-file-copy-plus': {},
   }
 }
 

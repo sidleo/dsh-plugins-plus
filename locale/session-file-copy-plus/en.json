@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session file copy",
+    "description": "Right-click a session file link or use the copy button on a delivered-file card to put the file itself on the system clipboard. Paste it into Finder or another app that accepts file references. Desktop only; the clipboard belongs to the machine running the Host, and the file is never uploaded."
+  }
+}

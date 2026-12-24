@@ -14,7 +14,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -67,11 +67,17 @@ check('resolves defaults through volatile references', () => {
   assert.equal(typeof resolved.presetsMode.get, 'function', 'presetsMode must be a volatile reference')
   assert.equal(resolved.presetsMode.get(), 'list')
   assert.deepEqual(resolved.presets.get(), [])
+  assert.equal(resolved.legacyBrowserImport.get(), '')
   const components = resolved.components.get()
   assert.equal(components['skill-filesystem-plus'].scanProject, true)
   assert.equal(components['skill-filesystem-plus'].scanParents, false)
   assert.deepEqual(components['skill-filesystem-plus'].parentDirs, [{ name: '.dsh' }, { name: '.agents' }])
   assert.deepEqual(components['agent-instructions-plus'].instructionFileCandidates, ['AGENTS.md', 'CLAUDE.md'])
+  assert.equal(components['browser-cookie-plus'].browser, 'auto')
+  assert.equal(components['browser-cookie-plus'].autoInject, true)
+  assert.equal(components['browser-cookie-plus'].refreshSeconds, 60)
+  assert.deepEqual(components['notify-plus'], {})
+  assert.deepEqual(components['session-file-copy-plus'], {})
 })
 
 check('keeps a supplied value over the default', () => {
@@ -93,6 +99,65 @@ check('normalizes a hand-edited subtree', () => {
   assert.equal(snapshot.components['skill-filesystem-plus'].scanParents, true)
   assert.equal(snapshot.components['skill-filesystem-plus'].scanProject, false, 'scanParents wins the exclusivity rule')
   assert.deepEqual(snapshot.components['skill-filesystem-plus'].parentDirs, [{ name: '.pi' }])
+})
+
+check('normalizes browser-cookie-plus settings from a hand-edited subtree', () => {
+  const browser = bundle.normalizeBrowserConfig({
+    browser: 'firefox',
+    profile: '  Profile 1  ',
+    scope: 'bogus',
+    domains: ['.Example.com', 'bad domain!', 'https://localhost', '.example.com', 'localhost'],
+    autoInject: false,
+    autoBridge: false,
+    includeSessionCookies: 0,
+    cdpPort: 70000,
+    userDataDir: '  /tmp/ud  ',
+    reloadAfterInject: false,
+    refreshSeconds: 5,
+  })
+  assert.equal(browser.browser, 'auto')
+  assert.equal(browser.profile, 'Profile 1')
+  assert.equal(browser.scope, 'all')
+  assert.deepEqual(browser.domains, ['.example.com', 'localhost'])
+  assert.equal(browser.autoInject, false)
+  assert.equal(browser.autoBridge, false)
+  assert.equal(browser.includeSessionCookies, true, 'only an explicit false disables a default-on switch')
+  assert.equal(browser.cdpPort, 0)
+  assert.equal(browser.userDataDir, '/tmp/ud')
+  assert.equal(browser.reloadAfterInject, false)
+  assert.equal(browser.refreshSeconds, 60)
+  const valid = bundle.normalizeBrowserConfig({
+    browser: 'chrome',
+    scope: 'allowlist',
+    domains: ['.example.com'],
+    cdpPort: 9222,
+    refreshSeconds: 120,
+  })
+  assert.equal(valid.browser, 'chrome')
+  assert.equal(valid.scope, 'allowlist')
+  assert.equal(valid.cdpPort, 9222)
+  assert.equal(valid.refreshSeconds, 120)
+})
+
+check('ships the three merged features as global components', () => {
+  assert.deepEqual(
+    bundle.COMPONENTS.map(component => component.id),
+    ['agent-instructions-plus', 'skill-filesystem-plus', 'notify-plus', 'browser-cookie-plus', 'session-file-copy-plus'],
+  )
+  for (const id of ['notify-plus', 'browser-cookie-plus', 'session-file-copy-plus']) {
+    const component = bundle.componentById(id)
+    assert.equal(component.takeover, 'none')
+    assert.equal(component.builtinRowId, undefined, 'a global component has no preset counterpart')
+  }
+  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  for (const id of ['notify-plus', 'browser-cookie-plus', 'session-file-copy-plus']) {
+    assert.match(patch, new RegExp(`- id: ${id}\\b`), `${id} row missing from cordis.patch.yml`)
+  }
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  for (const id of ['notify-plus', 'browser-cookie-plus', 'session-file-copy-plus']) {
+    assert.equal(manifest.exports[`./${id}`].default, `./lib/${id}.js`)
+    assert.equal(manifest.exports[`./${id}/locale/*`], `./locale/${id}/*`)
+  }
 })
 
 // ── Inheritance ──────────────────────────────────────────────────────
@@ -134,7 +199,7 @@ check('a global component has no preset selection', () => {
 
 console.log('\ntakeover planner')
 
-const [instructions, skills] = bundle.COMPONENTS
+const [instructions, skills, notifyComponent, browserComponent, sessionCopyComponent] = bundle.COMPONENTS
 const intent = (component, active) => ({ component, active, manageable: true })
 
 /** A shipped preset, shaped like `dsh-web-app/presets/standard.patch.yml`. */
@@ -344,6 +409,29 @@ check('a global component contributes no preset row', () => {
   assert.equal(planned.action, 'none')
 })
 
+check('the three merged feature components contribute no preset row', () => {
+  const planned = plan({
+    base: shipped,
+    inherited: shipped,
+    overridden: false,
+    intents: [
+      intent(instructions, true),
+      intent(skills, true),
+      intent(notifyComponent, true),
+      intent(browserComponent, true),
+      intent(sessionCopyComponent, true),
+    ],
+  })
+  const rows = planned.next.plugins
+  assert.equal(rows.find(row => row.id === 'agent-instructions').disabled, true)
+  assert.equal(rows.find(row => row.id === 'skill-filesystem').disabled, undefined)
+  assert.deepEqual(planned.activeComponents, ['agent-instructions-plus'])
+  assert.deepEqual(
+    rows.filter(row => row.id?.startsWith('dsh-plugins-plus-')).map(row => row.id),
+    ['dsh-plugins-plus-agent-instructions'],
+  )
+})
+
 check('cleans up a preset row an earlier release inserted for the global component', () => {
   const legacy = {
     ...shipped,
@@ -499,11 +587,29 @@ check('imports the standalone plugins\' settings files', () => {
     join(scratch, 'dsh-instruction-scan.json'),
     JSON.stringify({ scanParents: true, scanProject: false, maxBytes: 32768, dshHome: '~/.dsh' }),
   )
+  mkdirSync(join(scratch, 'browser-plus'), { recursive: true })
+  writeFileSync(
+    join(scratch, 'browser-plus', 'settings.json'),
+    JSON.stringify({
+      browser: 'chrome',
+      profile: 'Profile 1',
+      scope: 'allowlist',
+      domains: ['.example.com'],
+      autoInject: false,
+      refreshSeconds: 120,
+      cdpPort: 9222,
+    }),
+  )
   const files = bundle.readLegacyConfigs()
   const skills = files.find(file => file.componentId === 'skill-filesystem-plus')
   assert.deepEqual(skills.values.parentDirs, [{ name: '.dsh' }, { name: '.pi' }])
   const instructions = files.find(file => file.componentId === 'agent-instructions-plus')
   assert.equal(instructions.values.maxBytes, 32768)
+  const browser = files.find(file => file.componentId === 'browser-cookie-plus')
+  assert.equal(browser.path, join(scratch, 'browser-plus', 'settings.json'))
+  assert.equal(browser.values.browser, 'chrome')
+  assert.deepEqual(browser.values.domains, ['.example.com'])
+  assert.equal(browser.values.autoInject, false)
 })
 
 check('seeds only the fields the profile does not declare', () => {
@@ -530,6 +636,63 @@ check('seeds only the fields the profile does not declare', () => {
   assert.deepEqual(seed.components['skill-filesystem-plus'].parentDirs, [{ name: '.dsh' }, { name: '.pi' }])
   assert.equal(seed.adoptedPresets, undefined, 'a global component has no preset selection to adopt')
   assert.equal(seed.components['skill-filesystem-plus'].presets, undefined)
+  assert.equal(seed.components['browser-cookie-plus'].browser, 'chrome', 'old browser-plus settings are imported')
+  assert.equal(seed.components['browser-cookie-plus'].refreshSeconds, 120)
+  assert.ok(seed.readFiles.includes(join(scratch, 'browser-plus', 'settings.json')))
+})
+
+check('does not overwrite a browser setting the profile already declares', () => {
+  const seed = bundle.buildMigrationSeed({
+    currentOverride: {
+      components: {
+        'browser-cookie-plus': { browser: 'edge', domains: ['already.example'] },
+      },
+    },
+    compositions: [],
+    components: bundle.COMPONENTS,
+  })
+  const browser = seed.components['browser-cookie-plus']
+  assert.equal(browser.browser, undefined, 'explicit browser must be preserved')
+  assert.equal(browser.domains, undefined, 'explicit domains must be preserved')
+  assert.equal(browser.scope, 'allowlist', 'missing fields still import')
+  assert.equal(browser.refreshSeconds, 120)
+  const merged = bundle.mergeMigrationComponents(
+    { 'browser-cookie-plus': { refreshSeconds: 30, autoInject: true } },
+    [{ 'browser-cookie-plus': { browser: 'chrome', autoInject: false } }],
+  )
+  assert.deepEqual(merged['browser-cookie-plus'], {
+    refreshSeconds: 30,
+    autoInject: false,
+    browser: 'chrome',
+  }, 'merging a seed must keep existing profile fields inside the same component section')
+})
+
+check('browser settings use their own import marker after the older migration already ran', () => {
+  const oldStamp = '2026-01-01T00:00:00.000Z'
+  const browserSeed = bundle.buildMigrationSeed({
+    currentOverride: { legacyImport: oldStamp },
+    compositions: [],
+    components: bundle.COMPONENTS,
+    onlyComponentIds: ['browser-cookie-plus'],
+    markerField: 'legacyBrowserImport',
+  })
+  assert.deepEqual(Object.keys(browserSeed.components), ['browser-cookie-plus'])
+  assert.equal(browserSeed.components['browser-cookie-plus'].browser, 'chrome')
+  const recorded = bundle.buildMigrationSeed({
+    currentOverride: { legacyImport: oldStamp, legacyBrowserImport: oldStamp },
+    compositions: [],
+    components: bundle.COMPONENTS,
+    onlyComponentIds: ['browser-cookie-plus'],
+    markerField: 'legacyBrowserImport',
+  })
+  assert.equal(recorded.components, undefined, 'a recorded browser import must not run again')
+  const generalSeed = bundle.buildMigrationSeed({
+    currentOverride: { legacyImport: oldStamp, legacyBrowserImport: oldStamp },
+    compositions: [],
+    components: bundle.COMPONENTS,
+    onlyComponentIds: ['agent-instructions-plus', 'skill-filesystem-plus'],
+  })
+  assert.equal(generalSeed.components, undefined)
 })
 
 check('does not adopt a takeover the user already re-selected', () => {
@@ -671,6 +834,21 @@ const clientContext = {
                     scanGlobal: true,
                     parentDirs: [{ name: '.dsh' }, { name: '.agents' }],
                   },
+                  'notify-plus': {},
+                  'browser-cookie-plus': {
+                    browser: 'auto',
+                    profile: '',
+                    scope: 'all',
+                    domains: [],
+                    autoInject: true,
+                    autoBridge: true,
+                    includeSessionCookies: true,
+                    cdpPort: 0,
+                    userDataDir: '',
+                    reloadAfterInject: true,
+                    refreshSeconds: 60,
+                  },
+                  'session-file-copy-plus': {},
                 },
               },
             }),
@@ -697,16 +875,27 @@ check('registers a Settings section and both Plugins-page surfaces', () => {
   client.apply(clientContext)
   assert.ok(clientRegistry.includes('settings.section'), 'missing the Settings section')
   assert.ok(
+    clientRegistry.includes('settings.section:browser-cookie-plus'),
+    'missing the browser cookie settings section',
+  )
+  assert.ok(
     clientRegistry.includes('plugins.bundle.config:@sidleo3/dsh-plugins-plus'),
     'missing the bundle configuration page',
   )
-  for (const rowId of ['dsh-plugins-plus', 'agent-instructions-plus', 'skill-filesystem-plus']) {
+  for (const rowId of [
+    'dsh-plugins-plus',
+    'agent-instructions-plus',
+    'skill-filesystem-plus',
+    'notify-plus',
+    'browser-cookie-plus',
+    'session-file-copy-plus',
+  ]) {
     assert.ok(
       clientRegistry.includes(`plugins.row.config:@sidleo3/dsh-plugins-plus#${rowId}`),
       `missing the configuration page for row ${rowId}`,
     )
   }
-  assert.equal(registeredPages.size, 5)
+  assert.equal(registeredPages.size, 9)
 })
 
 // The dark buttons are background `label-primary` with `bg-layer-3` text; the
@@ -749,10 +938,16 @@ function checkRender(name, key, expected) {
   }
 }
 
-checkRender('renders the Settings section with both component cards', 'settings.section:dsh-plugins-plus', [
+checkRender('renders the Settings section with all component cards', 'settings.section:dsh-plugins-plus', [
   '全局配置',
   'agent-instructions-plus',
   'skill-filesystem-plus',
+  'notify-plus',
+  'browser-cookie-plus',
+  'session-file-copy-plus',
+  '系统通知',
+  '浏览器 Cookie 同步',
+  '会话文件复制',
   // Host data (the preset roster) arrives from the status route after mount,
   // so a first render must stand on its own: the global card, the mode picker
   // and the action buttons are all local.
@@ -775,6 +970,24 @@ checkRender(
   'renders the instruction component page',
   'plugins.row.config:@sidleo3/dsh-plugins-plus#agent-instructions-plus',
   ['指令文件名', '项目根标记', 'maxBytes'],
+)
+
+checkRender(
+  'renders the browser cookie settings section from the core configuration form',
+  'settings.section:browser-cookie-plus',
+  ['浏览器 Cookie 同步', '桥接状态', 'Cookie 来源', '共享范围', 'CDP 调试端口', '立即同步并注入', '安全提示'],
+)
+
+checkRender(
+  'renders the browser cookie component row page',
+  'plugins.row.config:@sidleo3/dsh-plugins-plus#browser-cookie-plus',
+  ['Cookie 来源', '共享范围', '保存设置'],
+)
+
+checkRender(
+  'renders the notification component card without editable parameters',
+  'plugins.row.config:@sidleo3/dsh-plugins-plus#notify-plus',
+  ['notify-plus', '此组件没有可配置参数', '未启用'],
 )
 
 // The scan-root preview and the run log used to sit on the configuration page;
@@ -817,6 +1030,183 @@ check('expand and collapse share one chevron glyph', () => {
     bundle.includes('.dppChevronOpen{transform:rotate(180deg)}'),
     'the open state must be the same glyph rotated, not a second drawing',
   )
+})
+
+await checkAsync('client features mount and unmount with their component rows', async () => {
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const notifications = []
+  class FakeNotification {
+    static permission = 'granted'
+    constructor(title, options) {
+      this.title = title
+      this.body = options.body
+      this.onclick = null
+      this.closed = false
+      notifications.push(this)
+    }
+    close() {
+      this.closed = true
+    }
+  }
+  const docListeners = new Map()
+  globalThis.document = {
+    hasFocus: () => false,
+    baseURI: 'http://127.0.0.1/',
+    head: { appendChild() {} },
+    querySelector: () => null,
+    createElement: () => ({ dataset: {}, setAttribute() {}, textContent: '' }),
+    addEventListener(name, fn) {
+      docListeners.set(name, fn)
+    },
+    removeEventListener(name) {
+      docListeners.delete(name)
+    },
+  }
+  globalThis.Notification = FakeNotification
+  globalThis.dshDesktop = {}
+
+  let statusComponents = [
+    { id: 'notify-plus', mounted: true },
+    { id: 'session-file-copy-plus', mounted: true },
+  ]
+  globalThis.fetch = async url => {
+    assert.equal(url, '/api/dsh-plugins-plus/status')
+    return { ok: true, status: 200, json: async () => ({ ok: true, components: statusComponents }) }
+  }
+
+  const remoteHandlers = []
+  const effects = []
+  const opened = []
+  const sockets = []
+  const menus = []
+  const slotRegisters = []
+  const disposed = []
+  const openedSessions = []
+  const featureSlots = {
+    inject(_key, callback) {
+      const dispose = callback()
+      if (typeof dispose === 'function') disposed.push(`inject:${_key}`)
+      return () => {
+        disposed.push(`inject:${_key}`)
+      }
+    },
+    register(definition) {
+      slotRegisters.push(`${definition.name}:${definition.key ?? definition.id ?? ''}`)
+      return () => {
+        disposed.push(`slot:${definition.name}`)
+      }
+    },
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'slots') return featureSlots
+      if (name === 'remote') {
+        return {
+          $on(_event, handler) {
+            remoteHandlers.push(handler)
+            return () => {}
+          },
+        }
+      }
+      if (name === 'connection') {
+        return {
+          openWebSocket(path) {
+            opened.push(path)
+            const handlers = new Map()
+            const socket = {
+              closed: false,
+              addEventListener(type, fn) {
+                handlers.set(type, fn)
+              },
+              close() {
+                socket.closed = true
+              },
+              emit(type, event) {
+                handlers.get(type)?.(event)
+              },
+            }
+            sockets.push(socket)
+            return socket
+          },
+        }
+      }
+      if (name === 'uiWorkspace') return { openSession: id => openedSessions.push(id) }
+      if (name === 'contextMenus') {
+        return {
+          register(definition) {
+            menus.push(definition)
+            return () => {
+              disposed.push(`menu:${definition.id}`)
+            }
+          },
+          notify() {},
+        }
+      }
+      if (name === 'locale') {
+        return {
+          register() {
+            return () => {
+              disposed.push('locale')
+            }
+          },
+          bind() {
+            return key => key
+          },
+        }
+      }
+      return undefined
+    },
+    effect(run) {
+      const dispose = run()
+      effects.push(dispose)
+      return dispose
+    },
+  }
+
+  try {
+    client.apply(ctx)
+    await sleep(20)
+    assert.deepEqual(opened, ['/api/dsh-plugins-plus/notify/socket'])
+    assert.equal(sockets.length, 1)
+    const socket = sockets[0]
+    socket.emit('message', {
+      data: JSON.stringify({ title: '会话完成', subtitle: '项目', body: '改完了', sessionId: 'session-42' }),
+    })
+    assert.equal(notifications.length, 1)
+    assert.equal(notifications[0].title, '会话完成')
+    assert.equal(notifications[0].body, '项目\n改完了')
+    notifications[0].onclick()
+    assert.deepEqual(openedSessions, ['session-42'])
+
+    const fileMenu = menus.find(menu => menu.id === 'session-file-copy.file')
+    assert.ok(fileMenu, 'the file context menu was not registered')
+    assert.equal(fileMenu.target, 'file')
+    const items = fileMenu.resolve({ sessionId: 's', path: '/tmp/a.txt' }, { aborted: false })
+    assert.equal(items.length, 1)
+    assert.equal(items[0].label, 'menu.copy')
+    assert.ok(slotRegisters.includes('deliverables.file.actions:session-file-copy'))
+
+    statusComponents = [
+      { id: 'notify-plus', mounted: false },
+      { id: 'session-file-copy-plus', mounted: false },
+    ]
+    remoteHandlers[0]()
+    await sleep(20)
+    assert.equal(socket.closed, true, 'the notification socket stays open after disabling the component')
+    assert.ok(disposed.includes('menu:session-file-copy.file'), 'the file context menu was not withdrawn')
+    assert.ok(disposed.includes('slot:deliverables.file.actions'), 'the delivered-file action was not withdrawn')
+    assert.ok(!docListeners.has('pointerdown'), 'notification document listeners were not removed')
+  } finally {
+    for (const dispose of effects) {
+      try {
+        dispose?.()
+      } catch {}
+    }
+    delete globalThis.document
+    delete globalThis.Notification
+    delete globalThis.fetch
+    delete globalThis.dshDesktop
+  }
 })
 
 // ── Published imports ────────────────────────────────────────────────
@@ -983,6 +1373,327 @@ await checkAsync('skill parsing keeps the body and rejects malformed frontmatter
   assert.equal((await skillPreset.decodeSkill(fs, '/skills/hidden/SKILL.md'))?.modelInvocable, false, 'unquoted 1 disables the model surface')
   assert.equal((await skillPreset.decodeSkill(fs, '/skills/legacy/SKILL.md')), undefined, 'a legacy camelCase key is rejected')
   assert.equal((await skillPreset.decodeSkill(fs, '/skills/bad/SKILL.md')), undefined, 'a non-boolean invocation value is rejected')
+})
+
+// ── Merged components ────────────────────────────────────────────────
+
+console.log('\nmerged component semantics')
+
+const notifyBundle = await import('../lib/notify-plus.js')
+const browserBundle = await import('../lib/browser-cookie-plus.js')
+const fileCopyBundle = await import('../lib/session-file-copy-plus.js')
+
+/** Decode a server frame (unmasked); only text/ping lengths used by the test. */
+function decodeFrame(buffer) {
+  const opcode = buffer[0] & 0x0f
+  let length = buffer[1] & 0x7f
+  let offset = 2
+  if (length === 126) {
+    length = buffer.readUInt16BE(2)
+    offset = 4
+  }
+  return { opcode, text: buffer.subarray(offset, offset + length).toString('utf8') }
+}
+
+check('notify handshake, frame lengths and text extraction', () => {
+  assert.equal(notifyBundle.acceptKey('dGhlIHNhbXBsZSBub25jZQ=='), 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=')
+  assert.match(notifyBundle.handshakeResponse('dGhlIHNhbXBsZSBub25jZQ=='), /^HTTP\/1\.1 101 Switching Protocols\r\n/)
+  assert.equal(notifyBundle.clip('  第一行\n第二行\t ', 20), '第一行 第二行')
+  const short = notifyBundle.encodeFrame('hi')
+  assert.deepEqual([...short.subarray(0, 2)], [0x81, 2])
+  assert.equal(decodeFrame(short).text, 'hi')
+  const text = '会'.repeat(60)
+  const long = notifyBundle.encodeFrame(text)
+  assert.deepEqual([...long.subarray(0, 2)], [0x81, 126])
+  assert.equal(decodeFrame(long).text, text)
+  assert.equal(decodeFrame(notifyBundle.encodeFrame('', 0x9)).opcode, 0x9)
+  const events = {
+    1: { type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: '思考' }, { type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }] } } },
+  }
+  const session = { surface: { nodes: [1] }, eventAt: seq => events[seq] }
+  assert.equal(notifyBundle.finalAnswerText(session), '第一段 第二段')
+  assert.equal(notifyBundle.finalAnswerText(undefined), '')
+  if (process.platform === 'darwin') {
+    const command = notifyBundle.commandFor({ title: '会话完成', subtitle: '插件开发', body: '已改完 3 个文件' })
+    assert.equal(command.file, '/usr/bin/osascript')
+    assert.match(command.args[1], /^display notification "已改完 3 个文件"/)
+    assert.match(command.args[1], / with title "会话完成"/)
+    assert.match(command.args[1], / subtitle "插件开发"/)
+  }
+})
+
+check('notify host registers the merged paths, prepends the waterfalls and pushes to a subscribed page', () => {
+  const routes = new Map()
+  const upgrades = new Map()
+  const handlers = new Map()
+  const prepends = new Map()
+  const mounted = []
+  const service = {
+    registerComponent(id) {
+      mounted.push(id)
+      return () => {}
+    },
+  }
+  const webServer = {
+    register(route) {
+      routes.set(route.path, route)
+      return () => {}
+    },
+    registerUpgrade(route) {
+      upgrades.set(route.path, route)
+      return () => {}
+    },
+  }
+  const get = name =>
+    name === 'sessionTitle' ? { get: () => ({ title: '通知组件' }) }
+      : name === 'dshPluginsPlus' ? service
+        : name === 'webServer' ? webServer
+          : undefined
+  const ctx = {
+    on(name, fn, prepend) {
+      handlers.set(name, fn)
+      prepends.set(name, prepend === true)
+      return () => {}
+    },
+    get,
+    inject(names, callback) {
+      const scope = {
+        get: name => (names.includes(name) ? get(name) : undefined),
+        effect(run) {
+          return run()
+        },
+      }
+      callback(scope)
+      return () => {}
+    },
+    effect(run) {
+      return run()
+    },
+    logger: { info() {}, warn() {} },
+  }
+  notifyBundle.apply(ctx)
+  assert.deepEqual(mounted, ['notify-plus'])
+  assert.equal(prepends.get('user-questions/request'), true)
+  assert.equal(prepends.get('approval/request'), true)
+  const channel = upgrades.get('/api/dsh-plugins-plus/notify/socket')
+  assert.ok(channel, 'the notification WebSocket upgrade route must be registered')
+  const statusRoute = routes.get('/api/dsh-plugins-plus/notify/status')
+  assert.ok(statusRoute, 'the notification status route must be registered')
+
+  const socketWrites = []
+  const socket = {
+    write: chunk => socketWrites.push(chunk),
+    on() {},
+    end() {},
+    setNoDelay() {},
+    destroy() {},
+  }
+  channel.handler(
+    { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', upgrade: 'WebSocket' } },
+    socket,
+  )
+  assert.match(socketWrites[0], /^HTTP\/1\.1 101 Switching Protocols\r\n/)
+  socketWrites.length = 0
+  const session = {
+    id: 'session-1',
+    header: { cwd: '/tmp/项目' },
+    surface: { nodes: [1] },
+    eventAt: () => ({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '改完了' }] } },
+    }),
+  }
+  handlers.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  assert.equal(socketWrites.length, 1)
+  const frame = decodeFrame(socketWrites[0])
+  assert.equal(frame.opcode, 0x1)
+  const payload = JSON.parse(frame.text)
+  assert.equal(payload.title, '会话完成')
+  assert.equal(payload.subtitle, '通知组件')
+  assert.equal(payload.body, '改完了')
+  assert.equal(payload.sessionId, 'session-1')
+
+  const statusWrites = []
+  statusRoute.handler({}, { writeHead() {}, end: body => statusWrites.push(body) })
+  assert.deepEqual(JSON.parse(statusWrites[0]), { pages: 1 })
+})
+
+check('browser cookie filtering, CDP conversion and summaries', () => {
+  const cookies = [
+    {
+      hostKey: '.example.com',
+      name: 'a',
+      value: '1',
+      path: '/',
+      expiresUtc: '0',
+      expiresUnix: 0,
+      secure: true,
+      httpOnly: true,
+      sameSite: 'Lax',
+      isPersistent: false,
+      topFrameSiteKey: '',
+      hasCrossSiteAncestor: false,
+      sourceScheme: 2,
+    },
+    {
+      hostKey: 'app.example.com',
+      name: 'b',
+      value: '',
+      path: '/x',
+      expiresUtc: '1',
+      expiresUnix: 2000000000,
+      secure: false,
+      httpOnly: false,
+      sameSite: 'None',
+      isPersistent: true,
+      topFrameSiteKey: 'https://example.com',
+      hasCrossSiteAncestor: true,
+      sourceScheme: 2,
+    },
+  ]
+  const allowed = browserBundle.filterCookies(cookies, {
+    scope: 'allowlist',
+    domains: ['example.com'],
+    includeSessionCookies: false,
+  })
+  assert.deepEqual(allowed.map(cookie => cookie.name), ['b'])
+  assert.deepEqual(
+    browserBundle.filterCookies(cookies, { scope: 'allowlist', domains: ['.example.com'] }).map(cookie => cookie.name),
+    ['a', 'b'],
+  )
+  const domainCookie = browserBundle.toCdpCookie(cookies[0])
+  assert.equal(domainCookie.domain, '.example.com')
+  assert.equal(domainCookie.path, '/')
+  assert.equal(domainCookie.url, undefined)
+  assert.equal(domainCookie.sameSite, 'Lax')
+  assert.equal(domainCookie.expires, undefined)
+  const hostCookie = browserBundle.toCdpCookie(cookies[1])
+  assert.equal(hostCookie.url, 'http://app.example.com/x')
+  assert.equal(hostCookie.expires, 2000000000)
+  assert.deepEqual(hostCookie.partitionKey, {
+    topLevelSite: 'https://example.com',
+    hasCrossSiteAncestor: true,
+  })
+  const summary = browserBundle.summarize(cookies)
+  assert.equal(summary.count, 2)
+  assert.equal(summary.domainCount, 2)
+  assert.equal(summary.httpOnly, 1)
+  assert.equal(summary.secure, 1)
+  assert.equal(summary.session, 1)
+  assert.deepEqual(summary.topDomains, [
+    { domain: '.example.com', count: 1 },
+    { domain: 'app.example.com', count: 1 },
+  ])
+})
+
+check('browser auto-bridge decision, parent command parsing and relaunch script', () => {
+  const now = 1_790_000_000_000
+  const parent = { isDesktopApp: true, hasDebugPort: false }
+  const launch = browserBundle.planAutoBridge({
+    platform: 'darwin',
+    settings: { autoBridge: true },
+    parent,
+    marker: null,
+    now,
+  })
+  assert.equal(launch.action, 'relaunch')
+  assert.equal(launch.attempts, 1)
+  assert.equal(
+    browserBundle.planAutoBridge({
+      platform: 'darwin',
+      settings: { autoBridge: true },
+      parent: { isDesktopApp: true, hasDebugPort: true },
+      marker: { attempts: 2, lastAt: now - 1000 },
+      now,
+    }).action,
+    'reset',
+  )
+  assert.equal(
+    browserBundle.planAutoBridge({
+      platform: 'darwin',
+      settings: { autoBridge: true },
+      parent,
+      marker: { attempts: 1, lastAt: now - 60_000 },
+      now,
+    }).reason,
+    'recent-attempt',
+  )
+  assert.equal(
+    browserBundle.planAutoBridge({
+      platform: 'win32',
+      settings: { autoBridge: true },
+      parent,
+      marker: null,
+      now,
+    }).reason,
+    'platform',
+  )
+  const parsed = browserBundle.parseHostParentCommand(
+    '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --remote-debugging-port=9222',
+  )
+  assert.equal(parsed.isDesktopApp, true)
+  assert.equal(parsed.hasDebugPort, true)
+  assert.equal(parsed.port, 9222)
+  assert.equal(parsed.executableName, 'DeepSeek Harness')
+  assert.equal(browserBundle.parseHostParentCommand('node index.js').isDesktopApp, false)
+  const script = browserBundle.buildRelaunchScript({
+    appBundle: '/Applications/DeepSeek Harness.app',
+    executableName: 'DeepSeek Harness',
+    port: 9222,
+    logFile: '/tmp/browser-plus/relaunch.log',
+    resultFile: '/tmp/browser-plus/relaunch-result.json',
+  })
+  assert.match(script, /^#!\/bin\/zsh\n/)
+  assert.match(script, /--remote-debugging-port="\$PORT"/)
+  assert.match(script, /open -a "\$APP_BUNDLE"/)
+  assert.match(script, /write_result failed port-not-ready/)
+})
+
+check('session file copy host registers the merged authenticated copy route', () => {
+  const routes = []
+  const mounted = []
+  const service = {
+    registerComponent(id) {
+      mounted.push(id)
+      return () => {}
+    },
+  }
+  const ctx = {
+    inject(names, callback) {
+      callback({
+        get: name => (name === 'dshPluginsPlus' ? service : undefined),
+        effect(run) {
+          return run()
+        },
+      })
+      return () => {}
+    },
+    connection: {
+      fetch: {
+        register(route) {
+          routes.push(route)
+          return () => {}
+        },
+      },
+    },
+    effect(run) {
+      return run()
+    },
+    logger: { info() {}, warn() {} },
+  }
+  fileCopyBundle.apply(ctx)
+  assert.deepEqual(mounted, ['session-file-copy-plus'])
+  assert.equal(routes.length, 1)
+  assert.equal(routes[0].path, '/api/dsh-plugins-plus/session-file-copy/copy')
+  assert.deepEqual(routes[0].methods, ['POST'])
+  assert.equal(fileCopyBundle.stringValue(''), undefined)
+  assert.equal(fileCopyBundle.stringValue('session'), 'session')
+  assert.equal(fileCopyBundle.integerValue(-1), undefined)
+  assert.equal(fileCopyBundle.integerValue(0), 0)
+  assert.equal(fileCopyBundle.isPresentedData({ files: [] }), true)
+  assert.equal(fileCopyBundle.isPresentedData({ files: 'nope' }), false)
+  assert.equal(fileCopyBundle.isPresentedFile({ path: '  ' }), false)
+  assert.equal(fileCopyBundle.isPresentedFile({ path: 'report.xlsx' }), true)
 })
 
 // ── Report ───────────────────────────────────────────────────────────
