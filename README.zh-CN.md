@@ -7,7 +7,7 @@
 | `dsh-plugins-plus` | — | 核心行：唯一持有配置 schema、接管引擎、只读状态接口 |
 | `agent-instructions-plus` | `agent-instructions` | AGENTS.md 注入：四层扫描（cwd / 项目 / 逐级上级 / 全局）+ 可编辑文件名与预算 |
 | `skill-filesystem-plus` | `skill-filesystem` | 技能发现（全局增量）：内置保留并优先，只补内置未覆盖的根（可编辑上级目录名），无需选择预设 |
-| `notify-plus` | —（全局） | 系统通知：一轮对话结束、模型要求你回答、工具调用等你确认时发通知；页面开着时可点击跳回对应会话，无页面订阅时退回系统命令 |
+| `notify-plus` | —（全局） | 系统通知：一轮对话结束、模型要求你回答、工具调用等你确认时发通知；页面开着时可点击跳回对应会话，无页面订阅时退回系统命令；手机端（iOS 16.4+ 主屏幕 Web App、Android Chrome）可用 Web Push 在锁屏/后台收到通知 |
 | `browser-cookie-plus` | —（全局） | 把本机 Chrome / Edge 的登录 Cookie 通过本机 CDP 调试桥写入 DSH 内置浏览器；在「设置 → 浏览器 Cookie 同步」配置来源、共享范围、查看桥接状态并手动同步/注入 |
 | `session-file-copy-plus` | —（全局） | 仅桌面端：在会话文件链接右键或交付文件卡片点复制按钮，把文件本体放进系统剪贴板 |
 
@@ -35,7 +35,7 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 
 - 打开 `skill-filesystem-plus` → 组件行直接向全局技能注册表注册 provider，**所有预设与所有会话**都使用本插件的技能根；不动任何预设（早期版本插在预设里的行会被引擎清掉）。内置 `skill-filesystem` 继续负责它的标准根，同名技能仍由内置优先；
 - 关掉它 → provider 卸载，技能目录回到内置；预设组合不发生变化。
-- 打开 `notify-plus` → Host 开始监听会话结束、提问、审批事件并开启 WebSocket 通道；浏览器半在组件行挂载期间连接通道并弹可点击的页面通知。没有页面订阅时退回 `osascript` / `notify-send`。
+- 打开 `notify-plus` → Host 开始监听会话结束、提问、审批事件并开启 WebSocket 通道；浏览器半在组件行挂载期间连接通道并弹可点击的页面通知。没有页面订阅时退回 `osascript` / `notify-send`。手机端（iOS 16.4+ 主屏幕 Web App、Android Chrome）在授权后会单独订阅 Web Push：Host 用 VAPID 签名并经推送服务下发，页面挂起或锁屏时由 Service Worker 调 `showNotification()` 弹系统通知，点击回到对应会话。发送前 Host 会经通知 WebSocket 向所有已连接的页面（手机或电脑，未授权通知的页面也会连接并应答）询问「当前焦点会话」：只要有任一页面在前台且正看着该会话，这次通知就跳过 Web Push 与系统命令兜底（不在 Service Worker 里静默丢弃，避免 iOS 撤销订阅）。如果宿主端屏幕处于解锁状态，并且宿主这边有可用的桌面通知通道（可弹通知的电脑页面，或 `osascript` / `notify-send` 兜底），Host 还会跳过推给手机的 Web Push；宿主锁屏或探测不到锁屏状态时照常推送，避免人不在电脑前漏提醒。若会话存在处于 active 且 armed 状态的目标（goal），说明 agent 会自动继续下一轮，此时 `turn/end` 不发送「会话完成」通知。
 - 打开 `browser-cookie-plus` → 开始读取 Cookie、自动注入循环、注册 `browser_plus` agent 工具与 `/api/dsh-plugins-plus/browser/{state,action}`；设置里同时出现「浏览器 Cookie 同步」分区。为桥接而**自动重启 App 默认关闭**，需要时在分区里勾选「自动启用桥接」，下次启动 DSH 生效。高级设置里的 CDP 端口与浏览器用户数据目录也可编辑。
 - 打开 `session-file-copy-plus` → 桌面端出现文件链接右键「复制文件本体」和交付文件卡片复制按钮；浏览器半检查 `dshDesktop`，普通网页端不显示。该界面需要 DSH 0.4 及以上（使用其 `contextMenus` 客户端服务）；旧 Host 仍会挂载 Host 行并提供复制路由，但不显示复制菜单。
 
@@ -58,7 +58,7 @@ dsh plugin --profile <profile> add link:/path/to/dsh-plugins-plus
 
 并入功能的接口都在本 bundle 前缀下：
 
-- 系统通知：`GET /api/dsh-plugins-plus/notify/status`、WebSocket `/api/dsh-plugins-plus/notify/socket`
+- 系统通知：`GET /api/dsh-plugins-plus/notify/status`（`pages` 可弹页面通知的页数 + `desktopPages` 其中可作桌面通知通道的非移动端页面数 + `pushSubscriptions` + `focusPages` 已登记可应答焦点查询的页数）、WebSocket `/api/dsh-plugins-plus/notify/socket`；Web Push：`GET /api/dsh-plugins-plus/notify/push/key`、`POST /api/dsh-plugins-plus/notify/push/subscribe`、Service Worker `/api/dsh-plugins-plus/notify/sw.js`（响应头 `Service-Worker-Allowed: /`）；通知决策日志：`$DSH_HOME/notify-plus/decisions.jsonl`
 - 浏览器 Cookie：`GET /api/dsh-plugins-plus/browser/state`、`POST /api/dsh-plugins-plus/browser/action`
 - 会话文件复制：`POST /api/dsh-plugins-plus/session-file-copy/copy`（bundle 认证范围内）
 
@@ -131,7 +131,7 @@ pnpm install --ignore-scripts
 pnpm resolve-types     # 从正在运行的 DSH 安装解析 @deepseek-ai/* 类型（.dsh-types/，gitignore）
 pnpm typecheck         # 期望 0 错误
 pnpm build             # tsdown → lib/{index,agent-instructions,skill-filesystem,notify-plus,browser-cookie-plus,session-file-copy-plus,*-preset,client}.js
-pnpm smoke             # 58 项检查：schema / 全局功能组件 / 继承 / 接管规划 / 迁移 / client 契约 / 并入组件语义
+pnpm smoke             # 63 项检查：schema / 全局功能组件 / 继承 / 接管规划 / 迁移 / client 契约 / 并入组件语义
 
 # 真实隔离 profile 的 E2E：认证、WebSocket 准入、预设不变、路由撤回
 node scripts/e2e/run-global-components.mjs                                   # App 自带 CLI（0.4）

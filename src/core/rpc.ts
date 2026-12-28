@@ -98,43 +98,58 @@ export function registerRoutes(ctx: Context, handlers: RpcHandlers): boolean {
     }
   }
 
-  webServer.register({
-    kind: 'exact',
-    path: `${API_PREFIX}/status`,
-    handler: guard('status', () => handlers.status()),
-  })
+  const disposers: Array<() => void> = []
+  try {
+    disposers.push(webServer.register({
+      kind: 'exact',
+      path: `${API_PREFIX}/status`,
+      handler: guard('status', () => handlers.status()),
+    }))
 
-  webServer.register({
-    kind: 'exact',
-    path: `${API_PREFIX}/log`,
-    handler: async (req, res) => {
-      const method = req.method?.toUpperCase()
-      if (method !== undefined && method !== 'GET' && method !== 'HEAD') {
-        sendText(res, 'GET required', 405)
-        return
-      }
-      try {
-        sendText(res, await handlers.log())
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        ctx.logger?.warn?.(`[dsh-plugins-plus] log failed: ${message}`)
-        sendText(res, `读取运行日志失败：${message}`, 500)
-      }
-    },
-  })
+    disposers.push(webServer.register({
+      kind: 'exact',
+      path: `${API_PREFIX}/log`,
+      handler: async (req, res) => {
+        const method = req.method?.toUpperCase()
+        if (method !== undefined && method !== 'GET' && method !== 'HEAD') {
+          sendText(res, 'GET required', 405)
+          return
+        }
+        try {
+          sendText(res, await handlers.log())
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          ctx.logger?.warn?.(`[dsh-plugins-plus] log failed: ${message}`)
+          sendText(res, `读取运行日志失败：${message}`, 500)
+        }
+      },
+    }))
 
-  webServer.register({
-    kind: 'exact',
-    path: `${API_PREFIX}/reconcile`,
-    handler: guard('reconcile', async req => {
-      const method = req.method?.toUpperCase()
-      if (method !== undefined && method !== 'POST') {
-        throw new Error('POST required')
-      }
-      // Drain the body so the socket is reusable even when the client sent one.
-      await readBody(req).catch(() => '')
-      return handlers.reconcile()
-    }),
+    disposers.push(webServer.register({
+      kind: 'exact',
+      path: `${API_PREFIX}/reconcile`,
+      handler: guard('reconcile', async req => {
+        const method = req.method?.toUpperCase()
+        if (method !== undefined && method !== 'POST') {
+          throw new Error('POST required')
+        }
+        // Drain the body so the socket is reusable even when the client sent one.
+        await readBody(req).catch(() => '')
+        return handlers.reconcile()
+      }),
+    }))
+  } catch (error) {
+    for (const dispose of disposers.splice(0).reverse()) dispose()
+    throw error
+  }
+
+  // webServer.register only returns a disposer; it does not tie the route to
+  // the calling fiber. Without an effect the old core row keeps `/status`,
+  // `/log` and `/reconcile` alive after a reload, so the replacement row hits
+  // "duplicate exact route" and the browser keeps reading the disposed
+  // service's mounted=false snapshot (the notification page never reconnects).
+  ctx.effect(() => () => {
+    for (const dispose of disposers.splice(0).reverse()) dispose()
   })
 
   return true

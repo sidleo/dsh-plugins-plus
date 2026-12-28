@@ -9,7 +9,7 @@ One DeepSeek Harness (DSH) bundle that ships **independently switchable componen
 | `dsh-plugins-plus` | — | Core row: owns the single configuration schema, the takeover engine, and the read-only status API |
 | `agent-instructions-plus` | `agent-instructions` | AGENTS.md injection: four scan layers (cwd / project / every ancestor / global) with editable file names and budgets |
 | `skill-filesystem-plus` | `skill-filesystem` | Skill discovery (global augment): the built-in stays in charge and wins collisions, this bundle adds the roots it does not scan — no preset selection needed |
-| `notify-plus` | — (global) | System notifications when a turn ends, the model asks you to answer, or a tool call waits for approval; clicking jumps back to the session |
+| `notify-plus` | — (global) | System notifications when a turn ends, the model asks you to answer, or a tool call waits for approval; clicking jumps back to the session; mobile Web Push (iOS 16.4+ Home Screen web app, Android Chrome) reaches the lock screen and background |
 | `browser-cookie-plus` | — (global) | Mirrors Chrome / Edge login cookies into the DSH built-in browser through a local CDP debugging bridge; settings, bridge status and manual inject live in Settings → Browser cookie sync |
 | `session-file-copy-plus` | — (global) | Desktop only: right-click a session file link or use the delivered-file card button to put the file itself on the system clipboard |
 
@@ -37,7 +37,7 @@ Sidebar **Plugins** → the `DSH Plugins Plus` card → flip the row switch of t
 
 - Turning `skill-filesystem-plus` on registers the provider into the global skill registry: **every preset and every session** sees this bundle's skill roots, and no preset is touched (rows earlier releases inserted are cleaned up by the engine). The built-in `skill-filesystem` keeps its standard roots and still wins name collisions.
 - Turning it off unloads the provider; the catalog falls back to the built-in and preset compositions stay unchanged.
-- Turning `notify-plus` on starts the Host notification listeners and WebSocket channel; the browser half connects and shows clickable Web Notifications while the component row is mounted. Without a subscribed page the Host falls back to `osascript` / `notify-send`.
+- Turning `notify-plus` on starts the Host notification listeners and WebSocket channel; the browser half connects and shows clickable Web Notifications while the component row is mounted. Without a subscribed page the Host falls back to `osascript` / `notify-send`. On mobile (iOS 16.4+ Home Screen web app, Android Chrome) the page separately subscribes to Web Push after permission: the Host signs with VAPID and delivers through the push service, and the Service Worker calls `showNotification()` while the page is suspended or the phone is locked; clicking returns to the session. Before sending, the Host asks every connected page (phone or desktop, including pages without notification permission) over the notification WebSocket which session is focused: if any page is in the foreground on that same session, Web Push and the system-command fallback are skipped for this event (never dropped inside the Service Worker, because iOS revokes subscriptions after silent pushes). If the Host screen is unlocked and the Host has a usable desktop notification channel — a notifiable desktop page or the `osascript` / `notify-send` fallback — Web Push to phones is skipped for that event; a locked or undetected screen still pushes, so alerts are not missed while away. While a goal is active and armed (the harness will auto-continue), a completed turn does not send a "session complete" notification.
 - Turning `browser-cookie-plus` on starts cookie reading, the CDP bridge auto-injection loop, the `browser_plus` agent tool and `/api/dsh-plugins-plus/browser/{state,action}`. Its settings page also appears in Settings as **浏览器 Cookie 同步** / Browser cookie sync. Automatic relaunch of the app to enable the debugging bridge is **off by default**; enable "auto bridge" in that section if you want it, and the choice takes effect on the next DSH launch. The advanced CDP port and browser user-data directory are editable there as well.
 - Turning `session-file-copy-plus` on adds the desktop context-menu item and delivered-file copy button. The browser half checks `dshDesktop`, so ordinary web pages do not show the entry. This UI requires DSH 0.4 or newer (it uses the `contextMenus` client service); an older Host still mounts the Host row and serves the copy route, but offers no copy menu.
 
@@ -57,7 +57,7 @@ The browser cookie component has its own settings section, **Settings → 浏览
 
 The merged feature endpoints live under the bundle API prefix:
 
-- notifications: `GET /api/dsh-plugins-plus/notify/status` and WebSocket `/api/dsh-plugins-plus/notify/socket`
+- notifications: `GET /api/dsh-plugins-plus/notify/status` (`pages` notifiable pages + `desktopPages` notifiable non-mobile pages + `pushSubscriptions` + `focusPages` focus-capable pages), WebSocket `/api/dsh-plugins-plus/notify/socket`; Web Push: `GET /api/dsh-plugins-plus/notify/push/key`, `POST /api/dsh-plugins-plus/notify/push/subscribe`, Service Worker `/api/dsh-plugins-plus/notify/sw.js` (sent with `Service-Worker-Allowed: /`); decision log: `$DSH_HOME/notify-plus/decisions.jsonl`
 - browser cookies: `GET /api/dsh-plugins-plus/browser/state` and `POST /api/dsh-plugins-plus/browser/action`
 - session file copy: `POST /api/dsh-plugins-plus/session-file-copy/copy` (bundle-authenticated)
 
@@ -128,7 +128,7 @@ pnpm install --ignore-scripts
 pnpm resolve-types     # resolve @deepseek-ai/* types from the RUNNING DSH install (.dsh-types/, gitignored)
 pnpm typecheck         # expect 0 errors
 pnpm build             # tsdown → lib/{index,agent-instructions,skill-filesystem,notify-plus,browser-cookie-plus,session-file-copy-plus,*-preset,client}.js
-pnpm smoke             # 58 checks: schema, global feature components, inheritance, takeover planning, migration, client contract, merged semantics
+pnpm smoke             # 63 checks: schema, global feature components, inheritance, takeover planning, migration, client contract, merged semantics
 
 # Real isolated-profile E2E for auth, WebSocket admission, presets and route withdrawal.
 node scripts/e2e/run-global-components.mjs                                   # the bundled desktop CLI (0.4)

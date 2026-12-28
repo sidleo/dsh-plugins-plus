@@ -58,6 +58,10 @@ export class PluginsPlusService extends Service {
   private readonly config: PluginsPlusConfig
   private readonly mountedIds = new Set<string>()
   private readonly everMountedIds = new Set<string>()
+  /** Live activator fibers per component; a reload may overlap the old and new fiber. */
+  private readonly mountCounts = new Map<string, number>()
+  /** Rows whose derived state must drop stale data when the configuration moves. */
+  private readonly configListeners = new Set<() => void>()
   private hooks: EngineHooks | undefined
 
   /**
@@ -148,11 +152,24 @@ export class PluginsPlusService extends Service {
    * @returns the disposer the caller wraps in its own effect.
    */
   registerComponent(componentId: string): () => void {
-    this.mountedIds.add(componentId)
+    const count = (this.mountCounts.get(componentId) ?? 0) + 1
+    this.mountCounts.set(componentId, count)
     this.everMountedIds.add(componentId)
-    this.notify('component-mounted')
+    if (count === 1) {
+      this.mountedIds.add(componentId)
+      this.notify('component-mounted')
+    }
+    let released = false
     return () => {
-      this.mountedIds.delete(componentId)
+      if (released) return
+      released = true
+      const remaining = (this.mountCounts.get(componentId) ?? 1) - 1
+      if (remaining > 0) {
+        this.mountCounts.set(componentId, remaining)
+        return
+      }
+      this.mountCounts.delete(componentId)
+      if (!this.mountedIds.delete(componentId)) return
       this.notify('component-unmounted')
     }
   }
@@ -164,7 +181,31 @@ export class PluginsPlusService extends Service {
    * @param reason - short label recorded by the engine.
    */
   announce(reason: string): void {
+    if (reason === 'config' || reason === 'settings-write') {
+      for (const listener of [...this.configListeners]) {
+        try {
+          listener()
+        } catch (error) {
+          this.ctx.logger?.warn?.(`[dsh-plugins-plus] config listener failed (${reason}): ${String(error)}`)
+        }
+      }
+    }
     this.notify(reason)
+  }
+
+  /**
+   * Subscribe to configuration announcements (a volatile commit or a Settings
+   * write). Rows whose cached derived state depends on configuration use this
+   * to drop stale data — e.g. the skill provider invalidates the skill catalog
+   * so new scan settings reach the next discovery without a restart.
+   * @param listener - called synchronously on each announcement.
+   * @returns disposer removing the listener.
+   */
+  onConfigChange(listener: () => void): () => void {
+    this.configListeners.add(listener)
+    return () => {
+      this.configListeners.delete(listener)
+    }
   }
 
   /**

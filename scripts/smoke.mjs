@@ -14,9 +14,12 @@
  */
 
 import assert from 'node:assert/strict'
+import { createPublicKey, verify } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
+import { Context } from '@deepseek-ai/cordis'
 
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-plugins-plus-smoke-'))
 process.env.DSH_HOME = scratch
@@ -161,6 +164,70 @@ check('ships the three merged features as global components', () => {
     assert.equal(manifest.exports[`./${id}`].default, `./lib/${id}.js`)
     assert.equal(manifest.exports[`./${id}/locale/*`], `./locale/${id}/*`)
   }
+})
+
+check('a stale component registration disposer cannot unmount the current fiber', () => {
+  // A hot reload can apply the new activator row before the old fiber finishes
+  // disposing. Both use the same service, so the old disposer must only drop
+  // its own registration — never the still-live new one.
+  const service = new bundle.PluginsPlusService(new Context(), {})
+  const stale = service.registerComponent('notify-plus')
+  const current = service.registerComponent('notify-plus')
+  stale()
+  assert.equal(service.mountedComponents().has('notify-plus'), true, 'the current row is still mounted')
+  current()
+  assert.equal(service.mountedComponents().has('notify-plus'), false, 'the last live row unmounts')
+  current()
+  assert.equal(service.mountedComponents().has('notify-plus'), false, 'a repeated dispose is harmless')
+})
+
+check('core HTTP routes are released with the core row', () => {
+  const routes = new Map()
+  const cleanups = []
+  const webServer = {
+    register(route) {
+      if (routes.has(route.path)) throw new Error(`duplicate exact route "${route.path}"`)
+      routes.set(route.path, route)
+      return () => {
+        routes.delete(route.path)
+      }
+    },
+  }
+  const ctx = {
+    get(name) {
+      return name === 'webServer' ? webServer : undefined
+    },
+    effect(run) {
+      const dispose = run()
+      if (typeof dispose === 'function') cleanups.push(dispose)
+      return dispose
+    },
+    logger: { warn() {} },
+  }
+  const handlers = {
+    status: async () => ({ ok: true }),
+    log: async () => '',
+    reconcile: async () => ({}),
+  }
+  assert.equal(bundle.registerRoutes(ctx, handlers), true)
+  assert.equal(routes.size, 3)
+  for (const cleanup of cleanups.splice(0)) cleanup()
+  assert.equal(routes.size, 0, 'reloading the core row must dispose the old routes')
+  assert.equal(bundle.registerRoutes(ctx, handlers), true, 'the replacement row must register the same paths')
+  assert.equal(routes.size, 3)
+})
+
+check('configuration announcements reach subscribed rows', () => {
+  const service = new bundle.PluginsPlusService(new Context(), {})
+  let calls = 0
+  const off = service.onConfigChange(() => { calls += 1 })
+  service.announce('config')
+  service.announce('settings-write')
+  service.announce('component-mounted')
+  assert.equal(calls, 2, 'both configuration paths notify, unrelated reasons do not')
+  off()
+  service.announce('config')
+  assert.equal(calls, 2, 'the disposer removes the listener')
 })
 
 // ── Inheritance ──────────────────────────────────────────────────────
@@ -1405,6 +1472,87 @@ await checkAsync('skill roots stay below built-in precedence and skip its standa
   assert.ok(extraRoots.includes('/tmp/dsh-plugins-plus-smoke-proj/.pi/skills'), 'a non-standard parent adds the project root')
   assert.ok(extraRoots.includes('/tmp/dsh-plugins-plus-smoke-home/.pi/skills'), 'a non-standard parent adds the home root')
   assert.ok(!extraRoots.includes('/tmp/dsh-plugins-plus-smoke-home/.dsh/skills'), 'the built-in home root is not scanned twice')
+  const parents = await skillPreset.computeRoots(
+    { scanCwd: false, scanProject: false, scanParents: true, scanGlobal: false, parentDirs: [{ name: '.agents' }] },
+    '/tmp/dsh-plugins-plus-smoke-proj/sub',
+    { fs: { ...fs, async stat() { return undefined } }, home: () => '/tmp/dsh-plugins-plus-smoke-home' },
+  )
+  assert.ok(
+    parents.some(root => root.root === '/tmp/dsh-plugins-plus-smoke-proj/.agents/skills' && root.source === 'parents'),
+    'scanParents reaches a parent directory .agents/skills root',
+  )
+})
+
+await checkAsync('skill component invalidates the catalog and resolves fs lazily', async () => {
+  const skillBundle = await import('../lib/skill-filesystem.js')
+  const { readFile, readdir, stat } = await import('node:fs/promises')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-plus-skill-lazy-'))
+  const work = join(dir, 'work')
+  const skillsRoot = join(dir, '.agents', 'skills')
+  mkdirSync(join(skillsRoot, 'demo'), { recursive: true })
+  writeFileSync(
+    join(skillsRoot, 'demo', 'SKILL.md'),
+    '---\nname: demo\ndescription: demo skill\n---\nbody',
+  )
+  const realFs = {
+    async resolve(path) { return { displayPath: path } },
+    async stat(target) {
+      try { return await stat(target.displayPath) } catch { return undefined }
+    },
+    async readText(target) { return await readFile(target.displayPath, 'utf8') },
+    async listDir(target) {
+      return (await readdir(target.displayPath, { withFileTypes: true })).map(entry => ({
+        type: entry.isDirectory() ? 'directory' : 'file',
+        name: entry.name,
+        target: { displayPath: join(target.displayPath, entry.name) },
+      }))
+    },
+  }
+  let fsAvailable = false
+  let providerFactory
+  let configListener
+  let invalidated = 0
+  const service = {
+    registerComponent() { return () => {} },
+    skillConfig() {
+      return { scanCwd: false, scanProject: false, scanParents: true, scanGlobal: false, parentDirs: [{ name: '.agents' }] }
+    },
+    onConfigChange(listener) { configListener = listener; return () => {} },
+  }
+  const skills = { registerProvider(create) { providerFactory = create; return () => {} } }
+  const get = name =>
+    name === 'skills' ? skills
+      : name === 'dshPluginsPlus' ? service
+        : name === 'fs' ? (fsAvailable ? realFs : undefined)
+          : undefined
+  const disposers = []
+  const ctx = {
+    get,
+    inject(names, callback) {
+      callback({
+        get: name => (names.includes(name) ? get(name) : undefined),
+        effect(run) { const dispose = run(); if (typeof dispose === 'function') disposers.push(dispose); return dispose },
+      })
+      return () => {}
+    },
+    effect(run) { const dispose = run(); if (typeof dispose === 'function') disposers.push(dispose); return dispose },
+    on() { return () => {} },
+    logger: { info() {}, warn() {} },
+  }
+  skillBundle.apply(ctx)
+  assert.equal(typeof providerFactory, 'function', 'the provider is registered into the global skill layer')
+  const control = { signal: new AbortController().signal, invalidate() { invalidated += 1 } }
+  const provider = providerFactory(control)
+  const before = await provider.list({ cwd: work })
+  assert.deepEqual(before, [], 'no filesystem service yet, no candidates')
+  fsAvailable = true
+  const after = await provider.list({ cwd: work })
+  assert.deepEqual(after.map(candidate => candidate.name), ['demo'], 'fs is resolved per read, so parent skills appear once it mounts')
+  assert.equal(typeof configListener, 'function', 'the skill component subscribes to configuration announcements')
+  configListener()
+  assert.equal(invalidated, 1, 'a configuration announcement invalidates the cached skill catalog')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  for (const dispose of disposers) await dispose?.()
 })
 
 await checkAsync('skill parsing keeps the body and rejects malformed frontmatter', async () => {
@@ -1447,6 +1595,19 @@ function decodeFrame(buffer) {
     offset = 4
   }
   return { opcode, text: buffer.subarray(offset, offset + length).toString('utf8') }
+}
+
+/** Encode one masked client text frame, the way a browser WebSocket sends it. */
+function maskedClientFrame(text) {
+  const payload = Buffer.from(text, 'utf8')
+  const mask = Buffer.from([0x12, 0x34, 0x56, 0x78])
+  const head =
+    payload.length < 126
+      ? Buffer.from([0x81, 0x80 | payload.length])
+      : Buffer.from([0x81, 0x80 | 126, payload.length >> 8, payload.length & 0xff])
+  const masked = Buffer.from(payload)
+  for (let index = 0; index < masked.length; index += 1) masked[index] ^= mask[index % 4]
+  return Buffer.concat([head, mask, masked])
 }
 
 check('notify handshake, frame lengths and text extraction', () => {
@@ -1570,7 +1731,700 @@ check('notify host registers the merged paths, prepends the waterfalls and pushe
 
   const statusWrites = []
   statusRoute.handler({}, { writeHead() {}, end: body => statusWrites.push(body) })
-  assert.deepEqual(JSON.parse(statusWrites[0]), { pages: 1 })
+  assert.deepEqual(JSON.parse(statusWrites[0]), {
+    pages: 1,
+    desktopPages: 1,
+    pushSubscriptions: 0,
+    focusPages: 0,
+  })
+})
+
+const rfcSubscription = {
+  endpoint: 'https://web.push.apple.com/QExample',
+  expirationTime: null,
+  keys: {
+    p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+    auth: 'BTBZMqHH6r4Tts7J_aSIgg',
+  },
+}
+
+check('notify Web Push encryption matches RFC 8291 and VAPID signs with ES256', () => {
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-notify-push-'))
+  try {
+    notifyBundle.resetPushStateCache()
+    const subscription = notifyBundle.normalizeSubscription(rfcSubscription)
+    assert.ok(subscription, 'a valid PushSubscription JSON must be accepted')
+    const body = notifyBundle.encryptPushPayload(
+      'When I grow up, I want to be a watermelon',
+      subscription,
+      {
+        asPrivateKey: 'yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw',
+        salt: Buffer.from('DGv6ra1nlYgDCS1FRnbzlw', 'base64url'),
+      },
+    )
+    assert.equal(
+      body.toString('base64url'),
+      'DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN',
+      'aes128gcm body must match the RFC 8291 example',
+    )
+    assert.equal(
+      notifyBundle.normalizeSubscription({ endpoint: 'http://example.com/p', keys: rfcSubscription.keys }),
+      undefined,
+      'push endpoints must be HTTPS',
+    )
+    assert.equal(
+      notifyBundle.normalizeSubscription({ endpoint: 'https://example.com/p', keys: { p256dh: 'x', auth: 'y' } }),
+      undefined,
+      'malformed keys must be rejected',
+    )
+    const state = notifyBundle.ensurePushState()
+    const publicKey = Buffer.from(state.vapid.publicKey, 'base64url')
+    assert.equal(publicKey.length, 65)
+    assert.equal(publicKey[0], 0x04)
+    const headers = notifyBundle.vapidHeaders('https://web.push.apple.com/abc', state.vapid, 1_700_000_000_000)
+    const match = /^vapid t=([^,]+), k=(.+)$/.exec(headers.Authorization)
+    assert.ok(match, 'Authorization must use the vapid scheme with t and k')
+    const [header, payload, signature] = match[1].split('.')
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString())
+    assert.equal(claims.aud, 'https://web.push.apple.com')
+    assert.equal(claims.sub, 'https://github.com/sidleo/dsh-plugins-plus')
+    assert.equal(claims.exp, 1_700_000_000 + 12 * 3600)
+    assert.deepEqual(JSON.parse(Buffer.from(header, 'base64url').toString()), { typ: 'JWT', alg: 'ES256' })
+    assert.equal(match[2], state.vapid.publicKey)
+    assert.equal(
+      verify(
+        'sha256',
+        Buffer.from(`${header}.${payload}`),
+        {
+          key: createPublicKey({
+            key: {
+              kty: 'EC',
+              crv: 'P-256',
+              x: publicKey.subarray(1, 33).toString('base64url'),
+              y: publicKey.subarray(33, 65).toString('base64url'),
+            },
+            format: 'jwk',
+          }),
+          dsaEncoding: 'ieee-p1363',
+        },
+        Buffer.from(signature, 'base64url'),
+      ),
+      true,
+      'VAPID JWT signature must verify with the stored public key',
+    )
+    assert.equal(notifyBundle.addPushSubscription(subscription).count, 1)
+    assert.equal(
+      notifyBundle.addPushSubscription(subscription).count,
+      1,
+      'the same endpoint must be refreshed, not duplicated',
+    )
+    notifyBundle.resetPushStateCache()
+    assert.equal(notifyBundle.readPushState().vapid.publicKey, state.vapid.publicKey, 'VAPID keys must persist')
+    assert.equal(notifyBundle.readPushState().subscriptions.length, 1)
+  } finally {
+    notifyBundle.resetPushStateCache()
+    process.env.DSH_HOME = previousHome
+  }
+})
+
+await checkAsync('notify service worker shows push notifications and routes clicks to the session', async () => {
+  const listeners = new Map()
+  const shown = []
+  const stored = new Map()
+  const messages = []
+  let focused = false
+  const self = {
+    location: { origin: 'https://faux.example' },
+    skipWaiting() {},
+    registration: {
+      async showNotification(title, options) {
+        shown.push({ title, options })
+      },
+    },
+    clients: {
+      claim() {},
+      async matchAll() {
+        return [
+          {
+            async focus() {
+              focused = true
+            },
+            postMessage(data) {
+              messages.push(data)
+            },
+          },
+        ]
+      },
+      async openWindow() {},
+    },
+    addEventListener(type, listener) {
+      listeners.set(type, listener)
+    },
+  }
+  runInNewContext(notifyBundle.SERVICE_WORKER_SOURCE, {
+    self,
+    URL,
+    Response: class {
+      constructor(body) {
+        this.body = body
+      }
+      async text() {
+        return this.body
+      }
+    },
+    caches: {
+      async open() {
+        return {
+          async put(key, response) {
+            stored.set(String(key), await response.text())
+          },
+        }
+      },
+    },
+  })
+  const waits = []
+  listeners.get('push')({
+    data: {
+      json: () => ({
+        id: 'message-1',
+        title: '会话完成',
+        subtitle: '项目',
+        body: '改完了',
+        sessionId: 'session-42',
+      }),
+    },
+    waitUntil(promise) {
+      waits.push(promise)
+    },
+  })
+  await Promise.all(waits.splice(0))
+  assert.equal(shown.length, 1)
+  assert.equal(shown[0].title, '会话完成')
+  assert.equal(shown[0].options.body, '项目\n改完了')
+  assert.equal(shown[0].options.tag, 'message-1')
+  assert.equal(shown[0].options.data.sessionId, 'session-42')
+  let closed = false
+  listeners.get('notificationclick')({
+    notification: {
+      data: { sessionId: 'session-42' },
+      close() {
+        closed = true
+      },
+    },
+    waitUntil(promise) {
+      waits.push(promise)
+    },
+  })
+  await Promise.all(waits.splice(0))
+  assert.equal(closed, true)
+  assert.equal(stored.get('https://faux.example/__dsh-notify-pending__'), 'session-42')
+  assert.equal(focused, true)
+  assert.equal(JSON.stringify(messages), JSON.stringify([{ type: 'dsh-notify-open-session', sessionId: 'session-42' }]))
+})
+
+await checkAsync('notify host serves the service worker and Web Push subscriptions', async () => {
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-notify-push-'))
+  notifyBundle.resetPushStateCache()
+  const routes = new Map()
+  const upgrades = new Map()
+  const fetchRoutes = new Map()
+  const handlers = new Map()
+  const service = {
+    registerComponent() {
+      return () => {}
+    },
+  }
+  const webServer = {
+    register(route) {
+      routes.set(route.path, route)
+      return () => {}
+    },
+    registerUpgrade(route) {
+      upgrades.set(route.path, route)
+      return () => {}
+    },
+  }
+  const connection = {
+    admit: () => ({ peer: {} }),
+    fetch: {
+      register(route) {
+        fetchRoutes.set(route.path, route)
+        return async () => {}
+      },
+    },
+  }
+  const get = name =>
+    name === 'sessionTitle' ? { get: () => ({ title: '通知组件' }) }
+      : name === 'dshPluginsPlus' ? service
+        : name === 'webServer' ? webServer
+          : name === 'connection' ? connection
+            : undefined
+  const ctx = {
+    on(name, fn) {
+      handlers.set(name, fn)
+      return () => {}
+    },
+    get,
+    inject(names, callback) {
+      callback({
+        get: name => (names.includes(name) ? get(name) : undefined),
+        effect(run) {
+          return run()
+        },
+      })
+      return () => {}
+    },
+    effect(run) {
+      return run()
+    },
+    logger: { info() {}, warn() {} },
+  }
+  try {
+    notifyBundle.apply(ctx)
+    const swRoute = routes.get('/api/dsh-plugins-plus/notify/sw.js')
+    assert.ok(swRoute, 'the Service Worker route must be registered')
+    let swStatus
+    let swHeaders
+    let swBody
+    swRoute.handler(
+      {},
+      {
+        writeHead(code, headers) {
+          swStatus = code
+          swHeaders = headers
+        },
+        end(body) {
+          swBody = body
+        },
+      },
+    )
+    assert.equal(swStatus, 200)
+    assert.match(swHeaders['content-type'], /javascript/)
+    assert.equal(swHeaders['service-worker-allowed'], '/')
+    assert.match(swBody, /showNotification/)
+    assert.match(swBody, /notificationclick/)
+
+    const keyRoute = fetchRoutes.get('/api/dsh-plugins-plus/notify/push/key')
+    const subscribeRoute = fetchRoutes.get('/api/dsh-plugins-plus/notify/push/subscribe')
+    assert.ok(keyRoute && subscribeRoute, 'the push key and subscribe routes must be registered')
+    assert.deepEqual(keyRoute.methods, ['GET'])
+    assert.deepEqual(subscribeRoute.methods, ['POST'])
+    const keyResponse = await keyRoute.fetch(new Request('http://localhost/api/dsh-plugins-plus/notify/push/key'))
+    const keyBody = await keyResponse.json()
+    assert.equal(keyResponse.status, 200)
+    assert.equal(Buffer.from(keyBody.key, 'base64url').length, 65, 'the key route returns the VAPID public key')
+
+    const badResponse = await subscribeRoute.fetch(
+      new Request('http://localhost/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({ subscription: { ...rfcSubscription, endpoint: 'http://insecure.example/p' } }),
+      }),
+    )
+    assert.equal(badResponse.status, 400, 'an invalid subscription must be rejected')
+    const subscribeResponse = await subscribeRoute.fetch(
+      new Request('http://localhost/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({ subscription: rfcSubscription }),
+      }),
+    )
+    assert.equal(subscribeResponse.status, 200)
+    assert.equal((await subscribeResponse.json()).count, 1)
+
+    const statusRoute = routes.get('/api/dsh-plugins-plus/notify/status')
+    const statusText = await new Promise(resolve => statusRoute.handler({}, { writeHead() {}, end: resolve }))
+    assert.deepEqual(JSON.parse(statusText), {
+      pages: 0,
+      desktopPages: 0,
+      pushSubscriptions: 1,
+      focusPages: 0,
+    })
+
+    const socketWrites = []
+    const socketHandlers = new Map()
+    const socket = {
+      write(chunk) {
+        socketWrites.push(chunk)
+      },
+      on(event, fn) {
+        socketHandlers.set(event, fn)
+      },
+      end() {},
+      setNoDelay() {},
+      destroy() {},
+    }
+    upgrades.get('/api/dsh-plugins-plus/notify/socket').handler(
+      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', upgrade: 'WebSocket' } },
+      socket,
+    )
+    socketWrites.length = 0
+    // This socket is a mobile page (no focus-ready hello): the host must still
+    // send Web Push because the phone itself is not a desktop channel.
+    socketHandlers.get('data')(
+      maskedClientFrame(JSON.stringify({ type: 'notify-hello', mobile: true })),
+    )
+    const pushed = []
+    globalThis.fetch = async (url, init) => {
+      pushed.push({ url, init })
+      return { status: 201 }
+    }
+    handlers.get('session/event')(
+      { id: 'session-push', header: { cwd: '/tmp/项目' }, surface: { nodes: [] }, eventAt: () => undefined },
+      { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    )
+    for (let attempt = 0; attempt < 40 && pushed.length === 0; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.equal(pushed.length, 1, 'a subscribed device receives Web Push even while a page is subscribed')
+    assert.equal(pushed[0].url, rfcSubscription.endpoint)
+    assert.equal(pushed[0].init.method, 'POST')
+    assert.equal(pushed[0].init.headers['Content-Encoding'], 'aes128gcm')
+    assert.match(pushed[0].init.headers.Authorization, /^vapid t=/)
+    assert.ok(pushed[0].init.body instanceof Uint8Array && pushed[0].init.body.length > 86)
+    assert.equal(socketWrites.length, 1, 'the page WebSocket still receives the message')
+
+    const results = await notifyBundle.sendPushToAll(
+      { id: 'cleanup', title: '清理', body: '失效订阅' },
+      { fetchImpl: async () => ({ status: 410 }) },
+    )
+    assert.equal(results.length, 1)
+    assert.equal(results[0].remove, true)
+    assert.equal(notifyBundle.readPushState().subscriptions.length, 0, '410 Gone drops the dead subscription')
+  } finally {
+    globalThis.fetch = previousFetch
+    notifyBundle.resetPushStateCache()
+    process.env.DSH_HOME = previousHome
+  }
+})
+
+await checkAsync('host screen lock probes and mobile push suppression', async () => {
+  const probe = (platform, output, env) =>
+    notifyBundle.readHostScreenState({ platform, env, run: async () => output })
+  assert.equal(await probe('darwin', '"IOConsoleLocked" = No'), 'unlocked')
+  assert.equal(await probe('darwin', '"CGSSessionScreenIsLocked" = Yes'), 'locked')
+  assert.equal(await probe('darwin', '<key>IOConsoleLocked</key>\n\t<true/>'), 'locked')
+  assert.equal(await probe('darwin', 'no lock markers here'), 'unknown')
+  assert.equal(await probe('win32', '"LogonUI.exe","123","Console","1","1,000 K"'), 'locked')
+  assert.equal(await probe('win32', 'INFO: No tasks are running which match the specified criteria.'), 'unlocked')
+  assert.equal(await probe('linux', 'yes\n', { XDG_SESSION_ID: '2' }), 'locked')
+  assert.equal(await probe('linux', 'no\n', { XDG_SESSION_ID: '2' }), 'unlocked')
+  assert.equal(await probe('linux', '', { XDG_SESSION_ID: '2' }), 'unknown')
+  assert.equal(
+    await notifyBundle.readHostScreenState({
+      platform: 'darwin',
+      run: async () => {
+        throw new Error('probe failed')
+      },
+    }),
+    'unknown',
+    'a failed probe must never suppress an alert',
+  )
+  assert.equal(notifyBundle.shouldSuppressMobilePush('unlocked', true), true)
+  assert.equal(notifyBundle.shouldSuppressMobilePush('unlocked', false), false)
+  assert.equal(notifyBundle.shouldSuppressMobilePush('locked', true), false)
+  assert.equal(notifyBundle.shouldSuppressMobilePush('unknown', true), false)
+})
+
+await checkAsync('an unlocked host skips the phone push when a desktop page can notify', async () => {
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-notify-host-'))
+  notifyBundle.resetPushStateCache()
+  const upgrades = new Map()
+  const fetchRoutes = new Map()
+  const handlers = new Map()
+  const service = {
+    registerComponent() {
+      return () => {}
+    },
+  }
+  const webServer = {
+    register() {
+      return () => {}
+    },
+    registerUpgrade(route) {
+      upgrades.set(route.path, route)
+      return () => {}
+    },
+  }
+  const connection = {
+    admit: () => ({ peer: {} }),
+    fetch: {
+      register(route) {
+        fetchRoutes.set(route.path, route)
+        return async () => {}
+      },
+    },
+  }
+  const get = name =>
+    name === 'dshPluginsPlus' ? service
+      : name === 'webServer' ? webServer
+        : name === 'connection' ? connection
+          : undefined
+  const ctx = {
+    on(name, fn) {
+      handlers.set(name, fn)
+      return () => {}
+    },
+    get,
+    inject(names, callback) {
+      callback({
+        get: name => (names.includes(name) ? get(name) : undefined),
+        effect(run) {
+          return run()
+        },
+      })
+      return () => {}
+    },
+    effect(run) {
+      return run()
+    },
+    logger: { info() {}, warn() {} },
+  }
+  try {
+    notifyBundle.apply(ctx)
+    const subscribeRoute = fetchRoutes.get('/api/dsh-plugins-plus/notify/push/subscribe')
+    const response = await subscribeRoute.fetch(
+      new Request('http://localhost/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({ subscription: rfcSubscription }),
+      }),
+    )
+    assert.equal(response.status, 200)
+
+    const socketHandlers = new Map()
+    const socket = {
+      write() {},
+      on(event, fn) {
+        socketHandlers.set(event, fn)
+      },
+      end() {},
+      destroy() {},
+      setNoDelay() {},
+    }
+    upgrades.get('/api/dsh-plugins-plus/notify/socket').handler(
+      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', upgrade: 'WebSocket' } },
+      socket,
+    )
+    // Legacy desktop hello: not a mobile page, not focus-ready, can show page notifications.
+    socketHandlers.get('data')(
+      maskedClientFrame(JSON.stringify({ type: 'notify-hello', mobile: false })),
+    )
+    const pushed = []
+    globalThis.fetch = async (url, init) => {
+      pushed.push({ url, init })
+      return { status: 201 }
+    }
+    const screen = await notifyBundle.readHostScreenState()
+    handlers.get('session/event')(
+      { id: 'session-desktop', header: { cwd: '/tmp/项目' }, surface: { nodes: [] }, eventAt: () => undefined },
+      { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    )
+    await new Promise(resolve => setTimeout(resolve, 50))
+    if (screen === 'unlocked') {
+      assert.equal(pushed.length, 0, 'the unlocked host already has a desktop notification channel')
+    } else {
+      assert.equal(pushed.length, 1, `host screen ${screen} must still push to the phone`)
+    }
+    const decisions = readFileSync(join(process.env.DSH_HOME, 'notify-plus', 'decisions.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+    const last = JSON.parse(decisions.at(-1))
+    assert.equal(last.hostScreen, screen)
+    assert.equal(last.action, screen === 'unlocked' ? 'skipped-host-unlocked' : 'pushed')
+  } finally {
+    globalThis.fetch = previousFetch
+    notifyBundle.resetPushStateCache()
+    process.env.DSH_HOME = previousHome
+  }
+})
+
+await checkAsync('notify phone foreground suppresses only the focused session push', async () => {
+  const clientBundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  for (const marker of ['requestAnimationFrame', 'notify-hello', 'notify-focus-query', 'notify-focus-state']) {
+    assert.ok(clientBundle.includes(marker), `client bundle must wire ${marker}`)
+  }
+  const frame = maskedClientFrame('{"type":"notify-hello"}')
+  const partial = notifyBundle.parseClientFrames(frame.subarray(0, 3))
+  assert.equal(partial.frames.length, 0, 'an incomplete masked frame must wait for more bytes')
+  const complete = notifyBundle.parseClientFrames(Buffer.concat([partial.rest, frame.subarray(3)]))
+  assert.equal(complete.frames.length, 1)
+  assert.equal(complete.frames[0].payload.toString('utf8'), '{"type":"notify-hello"}')
+
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-notify-focus-'))
+  notifyBundle.resetPushStateCache()
+  const routes = new Map()
+  const upgrades = new Map()
+  const fetchRoutes = new Map()
+  const handlers = new Map()
+  const service = {
+    registerComponent() {
+      return () => {}
+    },
+  }
+  const webServer = {
+    register(route) {
+      routes.set(route.path, route)
+      return () => {}
+    },
+    registerUpgrade(route) {
+      upgrades.set(route.path, route)
+      return () => {}
+    },
+  }
+  const connection = {
+    admit: () => ({ peer: {} }),
+    fetch: {
+      register(route) {
+        fetchRoutes.set(route.path, route)
+        return async () => {}
+      },
+    },
+  }
+  const get = name =>
+    name === 'sessionTitle' ? { get: () => ({ title: '通知组件' }) }
+      : name === 'dshPluginsPlus' ? service
+        : name === 'webServer' ? webServer
+          : name === 'connection' ? connection
+            : name === 'agents' ? { get: id => (id === 'session-goal' ? { id } : undefined) }
+              : name === 'goals' ? { get: agent => (agent?.id === 'session-goal' ? { phase: 'active', activation: 'armed' } : undefined) }
+            : undefined
+  const ctx = {
+    on(name, fn) {
+      handlers.set(name, fn)
+      return () => {}
+    },
+    get,
+    inject(names, callback) {
+      callback({
+        get: name => (names.includes(name) ? get(name) : undefined),
+        effect(run) {
+          return run()
+        },
+      })
+      return () => {}
+    },
+    effect(run) {
+      return run()
+    },
+    logger: { info() {}, warn() {} },
+  }
+  try {
+    notifyBundle.apply(ctx)
+    const subscribeRoute = fetchRoutes.get('/api/dsh-plugins-plus/notify/push/subscribe')
+    const subscribeResponse = await subscribeRoute.fetch(
+      new Request('http://localhost/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({ subscription: rfcSubscription }),
+      }),
+    )
+    assert.equal(subscribeResponse.status, 200)
+
+    const socketHandlers = new Map()
+    const written = []
+    const socket = {
+      write(chunk) {
+        written.push(Buffer.from(chunk))
+      },
+      on(event, fn) {
+        socketHandlers.set(event, fn)
+      },
+      end() {},
+      destroy() {},
+      setNoDelay() {},
+    }
+    upgrades.get('/api/dsh-plugins-plus/notify/socket').handler(
+      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', upgrade: 'WebSocket' } },
+      socket,
+    )
+    written.length = 0
+    // Split the hello across two chunks: the Host must reassemble partial frames.
+    const hello = maskedClientFrame(JSON.stringify({ type: 'notify-hello', endpoint: rfcSubscription.endpoint }))
+    socketHandlers.get('data')(hello.subarray(0, 5))
+    socketHandlers.get('data')(hello.subarray(5))
+
+    const pushed = []
+    globalThis.fetch = async (url, init) => {
+      pushed.push({ url, init })
+      return { status: 201 }
+    }
+    let activeSession = 'session-a'
+    let foreground = true
+    const fire = (sessionId, { respond = true } = {}) => {
+      handlers.get('session/event')(
+        { id: sessionId, header: { cwd: '/tmp/项目' }, surface: { nodes: [] }, eventAt: () => undefined },
+        { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+      )
+      if (!respond) return
+      for (const buffer of written.splice(0)) {
+        let message
+        try {
+          message = JSON.parse(decodeFrame(buffer).text)
+        } catch {
+          continue
+        }
+        if (message?.type !== 'notify-focus-query') continue
+        const reply = maskedClientFrame(
+          JSON.stringify({
+            type: 'notify-focus-state',
+            requestId: message.requestId,
+            foreground,
+            sessionId: activeSession,
+          }),
+        )
+        socketHandlers.get('data')(reply)
+      }
+    }
+    const settle = async (count = 8) => {
+      for (let index = 0; index < count; index += 1) await Promise.resolve()
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+
+    // Foreground and viewing session-a: session-a's push is skipped entirely
+    // (never sent, so WebKit cannot count it as a silent push).
+    fire('session-a')
+    await settle()
+    assert.equal(pushed.length, 0, 'the focused foreground session must not receive a push')
+
+    // Foreground on session-a, but an event for session-b: push goes out.
+    fire('session-b')
+    await settle()
+    assert.equal(pushed.length, 1, 'another session must still notify while the phone is foreground')
+
+    // Backgrounded page reports foreground=false: even the same session pushes.
+    pushed.length = 0
+    foreground = false
+    fire('session-a')
+    await settle()
+    assert.equal(pushed.length, 1, 'a background page must not suppress the push')
+
+    // No focus reply (locked/suspended/old client): after the timeout the push
+    // still goes out, so no alert is ever lost.
+    pushed.length = 0
+    foreground = true
+    fire('session-a', { respond: false })
+    for (let attempt = 0; attempt < 300 && pushed.length === 0; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(pushed.length, 1, 'an unanswered focus query must fall back to sending the push')
+
+    // An armed active goal will start the next round on its own, so a
+    // "completed" turn boundary is not the end of the session's work.
+    pushed.length = 0
+    written.length = 0
+    fire('session-goal', { respond: false })
+    await settle()
+    assert.equal(pushed.length, 0, 'an active goal must not send a completion push')
+    assert.equal(written.length, 0, 'an active goal must not send a completion page notification either')
+  } finally {
+    globalThis.fetch = previousFetch
+    notifyBundle.resetPushStateCache()
+    process.env.DSH_HOME = previousHome
+  }
 })
 
 check('browser cookie filtering, CDP conversion and summaries', () => {

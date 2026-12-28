@@ -516,7 +516,7 @@ function ComponentParams(props) {
   const set = patch => onChange({ ...value, ...patch })
   if (component.kind === 'notify') {
     return h('div', { className: 'dppHint' },
-      '此组件没有可配置参数。启用后，窗口开着时由页面弹可点击的系统通知，点击可跳回对应会话；没有页面订阅时退回 osascript / notify-send。子代理会话与用户主动停止不通知。')
+      '此组件没有可配置参数。启用后，桌面端窗口开着时由页面弹可点击的系统通知，点击可跳回对应会话；没有页面订阅时退回 osascript / notify-send。手机端（iOS 16.4+ 主屏幕 Web App、Android Chrome）授权后会订阅 Web Push，锁屏/后台也能收到系统通知。任一前台页面（手机或电脑）正看着某个会话时，该会话不弹系统通知（含推到手机的 Web Push）；宿主端屏幕解锁且桌面端有通知通道（可弹通知的页面或系统命令兜底）时，跳过推给手机的 Web Push，宿主锁屏时照常推送；agent 目标仍在自动推进时不弹完成通知；其他会话照常。子代理会话与用户主动停止不通知。')
   }
   if (component.kind === 'browser') {
     return h('div', { className: 'dppHint' },

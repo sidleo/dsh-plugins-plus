@@ -41,6 +41,7 @@ export {
   readSnapshot,
 } from './core/config.ts'
 export { PluginsPlusService, SERVICE_NAME } from './core/registry.ts'
+export { registerRoutes } from './core/rpc.ts'
 export { COMPONENTS, componentById, ownedPipelineRowIds } from './core/components.ts'
 export type { ComponentDescriptor } from './core/components.ts'
 export { mergeRows, planPreset, reconcile } from './core/takeover.ts'

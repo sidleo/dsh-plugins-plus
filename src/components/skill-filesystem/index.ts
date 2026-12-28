@@ -35,14 +35,16 @@ export const COMPONENT_ID = 'skill-filesystem-plus'
 
 export const name = 'skill-filesystem-plus'
 
-/** The provider registers into `ctx.skills`; wait for that service. */
-export const inject = ['skills']
+/** The provider registers into `ctx.skills` and reads files through `ctx.fs`. */
+export const inject = ['skills', 'fs']
 
 /**
  * Register the component and its provider while this row is loaded.
  * @param ctx - the row's context (global layer) with `skills` available.
  */
 export function apply(ctx: Context): void {
+  let control: SkillProviderControl | undefined
+
   ctx.inject(['dshPluginsPlus'], sctx => {
     const service = pluginsPlusService(sctx)
     if (service === undefined) return
@@ -50,14 +52,24 @@ export function apply(ctx: Context): void {
     sctx.effect(() => () => {
       dispose()
     })
+    // Scan settings live in the core row: a Settings write commits volatile
+    // config without remounting this row, so the skill registry's catalog
+    // cache must be invalidated explicitly or the old roots stay cached until
+    // an unrelated filesystem event.
+    const offConfig = service.onConfigChange(() => control?.invalidate())
+    sctx.effect(() => () => {
+      offConfig()
+    })
     ctx.logger?.info?.(`[dsh-plugins-plus] 组件已启用：${COMPONENT_ID}`)
   })
 
   const skills = ctx.get('skills')
   if (skills === undefined) return
 
-  const service = pluginsPlusService(ctx)
   const readConfig = (): SkillScanConfig => {
+    // Resolve per read: the core row can remount on a config change, and a
+    // captured instance would keep reading its old volatile references.
+    const service = pluginsPlusService(ctx)
     if (service === undefined) return DEFAULT_SCAN_CONFIG
     try {
       return service.skillConfig()
@@ -66,9 +78,6 @@ export function apply(ctx: Context): void {
     }
   }
 
-  const fs = ctx.get('fs') as ProviderFs | undefined
-  let control: SkillProviderControl | undefined
-
   // Watch the roots the latest scan used, so skills added by an IDE, git, or a
   // shell command reach the catalog: the first-party `fs/observed` events only
   // cover the model's own writes. Editing the scan layers re-arms the watcher.
@@ -76,7 +85,12 @@ export function apply(ctx: Context): void {
   const watcher = new SkillWatcher(() => control?.invalidate(), logger)
 
   const provider = makeSkillProvider(readConfig, {
-    fs,
+    // Resolve per read: this global row can start before the filesystem
+    // service is mounted, and a captured `undefined` would make every scan
+    // return an empty catalog for the life of the process.
+    get fs() {
+      return ctx.get('fs') as ProviderFs | undefined
+    },
     home: () => resolveUserHome(ctx as unknown as { get(name: string): unknown }),
     onRoots: roots => {
       void watcher.observeRoots(roots.map(root => root.root))

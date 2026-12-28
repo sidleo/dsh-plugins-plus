@@ -274,6 +274,54 @@ try {
   assert(notifyStatus.status === 200 && notifyStatus.json?.pages === 0, 'notify status route is not live')
   ok('notify status route is live')
 
+  const serviceWorker = await fetch(`${BASE}/api/dsh-plugins-plus/notify/sw.js`)
+  const serviceWorkerText = await serviceWorker.text()
+  assert(serviceWorker.status === 200, `notify service worker returned HTTP ${serviceWorker.status}`)
+  assert(serviceWorker.headers.get('service-worker-allowed') === '/', 'service worker must allow root scope')
+  assert((serviceWorker.headers.get('content-type') || '').includes('javascript'), 'service worker must be JavaScript')
+  assert(
+    serviceWorkerText.includes('showNotification') && serviceWorkerText.includes('notificationclick'),
+    'service worker is missing the push handlers',
+  )
+  ok('notify service worker is served for root scope')
+
+  const pushKey = await getJson('/api/dsh-plugins-plus/notify/push/key')
+  assert(pushKey.status === 200 && Buffer.from(pushKey.json?.key || '', 'base64url').length === 65, 'push key route failed')
+  const unauthPushKey = await getJson('/api/dsh-plugins-plus/notify/push/key', false)
+  assert(unauthPushKey.status === 401, `unauthenticated push key returned HTTP ${unauthPushKey.status}`)
+  const pushSubscription = {
+    endpoint: 'https://web.push.apple.com/e2e-example',
+    expirationTime: null,
+    keys: {
+      p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+      auth: 'BTBZMqHH6r4Tts7J_aSIgg',
+    },
+  }
+  const unauthSubscribe = await fetch(`${BASE}/api/dsh-plugins-plus/notify/push/subscribe`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ subscription: pushSubscription }),
+  })
+  assert(unauthSubscribe.status === 401, `unauthenticated push subscribe returned HTTP ${unauthSubscribe.status}`)
+  const badSubscribe = await fetch(`${BASE}/api/dsh-plugins-plus/notify/push/subscribe`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ subscription: { ...pushSubscription, endpoint: 'http://insecure.example/p' } }),
+  })
+  assert(badSubscribe.status === 400, `invalid push subscription returned HTTP ${badSubscribe.status}`)
+  const subscribed = await fetch(`${BASE}/api/dsh-plugins-plus/notify/push/subscribe`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ subscription: pushSubscription }),
+  })
+  assert(subscribed.status === 200 && (await subscribed.json()).count === 1, 'authenticated push subscribe failed')
+  const notifyStatusWithPush = await getJson('/api/dsh-plugins-plus/notify/status')
+  assert(
+    notifyStatusWithPush.json?.pushSubscriptions === 1 && notifyStatusWithPush.json?.pages === 0,
+    'push subscription count is not reflected in notify status',
+  )
+  ok('push key and subscribe routes are authenticated and stored')
+
   for (const [label, path, init] of [
     ['browser state', '/api/dsh-plugins-plus/browser/state?refresh=1', undefined],
     ['browser action', '/api/dsh-plugins-plus/browser/action', {
@@ -313,6 +361,37 @@ try {
   ok('notify WebSocket admits the signed-in page and counts it as subscribed')
   authSocket.socket.destroy()
 
+  // A profile reconcile (DSH upgrade, plugin install/update) can rebuild the
+  // core row while the component rows stay enabled. The old core routes must
+  // be disposed; otherwise the replacement row cannot register the same paths
+  // and /status keeps serving the old service with mounted=false.
+  const beforeReload = await getJson('/api/dsh-plugins-plus/status')
+  const beforeReportAt = beforeReload.json?.report?.at
+  assert(beforeReportAt, 'the pre-reload status has no engine report')
+  const disabledCore = unwrap(
+    await rpc('pluginManager/setPluginEnabled', { id: 'include:dsh-plugins-plus', enabled: false }),
+    'disable core row',
+  )
+  assert(disabledCore.application === 'applied', `core row disable: application=${disabledCore.application}`)
+  await waitFor(async () => {
+    const current = await getJson('/api/dsh-plugins-plus/status')
+    return current.status !== 200
+  }, 5000, 'core routes withdrawn')
+  const enabledCore = unwrap(
+    await rpc('pluginManager/setPluginEnabled', { id: 'include:dsh-plugins-plus', enabled: true }),
+    'enable core row',
+  )
+  assert(enabledCore.application === 'applied', `core row enable: application=${enabledCore.application}`)
+  await waitFor(async () => {
+    const current = await getJson('/api/dsh-plugins-plus/status')
+    return current.status === 200 && current.json?.ok
+      && current.json.report?.at !== beforeReportAt
+      && ids.every(id => current.json.components?.some(component => component.id === id && component.mounted === true))
+  }, 15_000, 'core row reloaded and components remounted')
+  const notifyAfterReload = await getJson('/api/dsh-plugins-plus/notify/status')
+  assert(notifyAfterReload.status === 200, 'notify route was not re-registered after the core row reload')
+  ok('reloading the core row releases and re-registers the bundle routes')
+
   for (const id of ids) {
     unwrap(
       await rpc('pluginManager/setPluginEnabled', { id: `include:${id}`, enabled: false }),
@@ -325,6 +404,13 @@ try {
   }, 15_000, 'rows unmounted')
   for (const [label, path, init] of [
     ['notify status', '/api/dsh-plugins-plus/notify/status', undefined],
+    ['notify service worker', '/api/dsh-plugins-plus/notify/sw.js', undefined],
+    ['notify push key', '/api/dsh-plugins-plus/notify/push/key', undefined],
+    ['notify push subscribe', '/api/dsh-plugins-plus/notify/push/subscribe', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: '{"subscription":{}}',
+    }],
     ['browser state', '/api/dsh-plugins-plus/browser/state', undefined],
     ['browser action', '/api/dsh-plugins-plus/browser/action', {
       method: 'POST',
@@ -337,7 +423,7 @@ try {
       body: '{}',
     }],
   ]) {
-    const headers = label === 'notify status' || label === 'browser state' ? (cookie ? { cookie } : {}) : init.headers
+    const headers = init?.method === 'POST' ? init.headers : (cookie ? { cookie } : {})
     const response = await fetch(`${BASE}${path}`, { ...init, headers })
     assert(response.status === 404, `${label}: route survived unmount with HTTP ${response.status}`)
   }
