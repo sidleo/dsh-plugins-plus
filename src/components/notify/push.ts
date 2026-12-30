@@ -7,6 +7,17 @@
  * `$DSH_HOME/notify-plus/push.json` (mode 0600), because a subscription is
  * bound to the VAPID public key that created it.
  *
+ * State is read from disk on every access (no module-level cache): the Host
+ * may reload this row, the file may be rotated by another DSH process sharing
+ * `$DSH_HOME`, and a stale in-memory snapshot must never overwrite a newer
+ * file. Mutations take an exclusive lock file, re-read the current state under
+ * that lock, and only then write atomically (temp file + rename).
+ *
+ * A corrupt or VAPID-mismatched state file is never silently replaced: the
+ * original is renamed to a timestamped `.bak` next to it (0600 preserved) and
+ * the caller's warning callback is told about it; valid subscriptions that
+ * were still parseable are carried over into the regenerated state.
+ *
  * A subscription only reaches a real device when a Service Worker registered
  * on the same origin receives the `push` event and calls `showNotification`.
  * iOS 16.4+ requires the site to be added to the Home Screen; Android Chrome
@@ -22,7 +33,17 @@ import {
   randomBytes,
   sign,
 } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -74,11 +95,16 @@ const PUSH_TTL_SECONDS = 24 * 60 * 60
 const MAX_RECORD_BYTES = 4096
 /** A browser can register several installations; keep stale ones bounded. */
 const MAX_SUBSCRIPTIONS = 20
+/** Per-request timeout for one push service call. */
+const PUSH_REQUEST_TIMEOUT_MS = 5000
+/** Bound concurrent push requests so one slow service cannot block the rest. */
+const PUSH_CONCURRENCY = 4
+/** How long a mutation waits for the cross-process state lock. */
+const STATE_LOCK_TIMEOUT_MS = 2000
+/** A lock older than this is considered abandoned by a crashed process. */
+const STATE_LOCK_STALE_MS = 10_000
 
 type FetchLike = typeof fetch
-
-let cached: PushState | undefined
-let cachedFile: string | undefined
 
 /** Persistence path for the VAPID keys and device subscriptions. */
 export function pushStatePath(): string {
@@ -87,18 +113,44 @@ export function pushStatePath(): string {
   return join(home, 'notify-plus', 'push.json')
 }
 
+/** Whether a P-256 uncompressed point (0x04 || X || Y) lies on the curve. */
+function isValidP256Point(publicKey: Buffer): boolean {
+  if (publicKey.length !== 65 || publicKey[0] !== 0x04) return false
+  try {
+    const ecdh = createECDH('prime256v1')
+    const scalar = Buffer.alloc(32)
+    scalar[31] = 1
+    ecdh.setPrivateKey(scalar)
+    ecdh.computeSecret(publicKey)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Validate that the stored public/private VAPID pair is a matching P-256 pair. */
 function isVapidKeys(value: unknown): value is VapidKeys {
   if (!value || typeof value !== 'object') return false
   const keys = value as Record<string, unknown>
   if (typeof keys.publicKey !== 'string' || typeof keys.privateKey !== 'string') return false
+  if (!/^[A-Za-z0-9_-]+$/.test(keys.publicKey) || !/^[A-Za-z0-9_-]+$/.test(keys.privateKey)) return false
   const publicKey = Buffer.from(keys.publicKey, 'base64url')
   const privateKey = Buffer.from(keys.privateKey, 'base64url')
-  return publicKey.length === 65 && publicKey[0] === 0x04 && privateKey.length === 32
+  if (publicKey.length !== 65 || publicKey[0] !== 0x04 || privateKey.length !== 32) return false
+  try {
+    const ecdh = createECDH('prime256v1')
+    ecdh.setPrivateKey(privateKey)
+    const derived = ecdh.getPublicKey()
+    return derived.length === publicKey.length && derived.equals(publicKey)
+  } catch {
+    return false
+  }
 }
 
 /**
  * Validate one browser PushSubscription (`toJSON()` shape). Endpoints must be
- * HTTPS and keys must be a P-256 uncompressed point plus a 16-byte auth secret.
+ * HTTPS and keys must be a P-256 uncompressed point on the curve plus a
+ * 16-byte auth secret.
  * @param input - untrusted subscription JSON from the browser.
  * @returns a clean record, or undefined when the shape is invalid.
  */
@@ -121,7 +173,7 @@ export function normalizeSubscription(input: unknown): PushSubscriptionRecord | 
   if (!/^[A-Za-z0-9_-]+=*$/.test(p256dh) || !/^[A-Za-z0-9_-]+=*$/.test(auth)) return undefined
   const publicKey = Buffer.from(p256dh, 'base64url')
   const authSecret = Buffer.from(auth, 'base64url')
-  if (publicKey.length !== 65 || publicKey[0] !== 0x04 || authSecret.length !== 16) return undefined
+  if (authSecret.length !== 16 || !isValidP256Point(publicKey)) return undefined
   const record: PushSubscriptionRecord = { endpoint, keys: { p256dh, auth } }
   if (raw.expirationTime === null || typeof raw.expirationTime === 'number') {
     record.expirationTime = raw.expirationTime as number | null
@@ -129,107 +181,234 @@ export function normalizeSubscription(input: unknown): PushSubscriptionRecord | 
   return record
 }
 
-function parseState(text: string): PushState | undefined {
+interface ParsedState {
+  state?: PushState
+  /** Why a present file was rejected; absent when the file simply did not exist. */
+  reason?: string
+  /** Subscriptions that were structurally valid even though the state was not. */
+  subscriptions: PushSubscriptionRecord[]
+}
+
+function parseState(text: string): ParsedState {
+  let raw: Record<string, any>
   try {
-    const raw = JSON.parse(text) as Record<string, any>
-    if (!raw || typeof raw !== 'object' || !isVapidKeys(raw.vapid)) return undefined
-    const subscriptions = Array.isArray(raw.subscriptions)
-      ? raw.subscriptions
-          .map(normalizeSubscription)
-          .filter((item): item is PushSubscriptionRecord => item !== undefined)
-          .slice(-MAX_SUBSCRIPTIONS)
-      : []
-    return { version: 1, vapid: raw.vapid, subscriptions }
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { reason: '根节点不是对象', subscriptions: [] }
+    }
+    raw = parsed as Record<string, any>
   } catch {
-    return undefined
+    return { reason: '不是有效 JSON', subscriptions: [] }
+  }
+  const subscriptions = Array.isArray(raw.subscriptions)
+    ? raw.subscriptions
+        .map(normalizeSubscription)
+        .filter((item): item is PushSubscriptionRecord => item !== undefined)
+        .slice(-MAX_SUBSCRIPTIONS)
+    : []
+  if (!isVapidKeys(raw.vapid)) {
+    const reason = raw.vapid === undefined ? '缺少 VAPID 密钥' : 'VAPID 密钥无效或公私钥不匹配'
+    return { reason, subscriptions }
+  }
+  return {
+    state: {
+      version: 1,
+      vapid: { publicKey: raw.vapid.publicKey, privateKey: raw.vapid.privateKey },
+      subscriptions,
+    },
+    subscriptions,
   }
 }
 
-/** Read persisted state without creating a key pair (used when sending). */
-export function readPushState(): PushState | undefined {
-  const file = pushStatePath()
-  if (cached !== undefined && cachedFile === file) return cached
+interface LoadedState {
+  state?: PushState
+  missing: boolean
+  reason?: string
+  subscriptions: PushSubscriptionRecord[]
+}
+
+function readStateFromDisk(file: string, onWarn?: (message: string) => void): LoadedState {
+  let text: string
   try {
-    const parsed = parseState(readFileSync(file, 'utf8'))
-    if (parsed === undefined) return undefined
-    cached = parsed
-    cachedFile = file
-    return cached
-  } catch {
-    return undefined
+    text = readFileSync(file, 'utf8')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT') return { missing: true, subscriptions: [] }
+    const message = error instanceof Error ? error.message : String(error)
+    onWarn?.(`notify-plus: 读取推送状态失败（${message}）`)
+    return { missing: false, reason: `读取失败：${message}`, subscriptions: [] }
   }
+  const parsed = parseState(text)
+  if (parsed.state !== undefined) return { state: parsed.state, missing: false, subscriptions: parsed.subscriptions }
+  const reason = parsed.reason ?? '状态无效'
+  onWarn?.(`notify-plus: 推送状态文件无效（${reason}）`)
+  return { missing: false, reason, subscriptions: parsed.subscriptions }
+}
+
+/** Read persisted state without creating a key pair (used when sending). */
+export function readPushState(onWarn?: (message: string) => void): PushState | undefined {
+  return readStateFromDisk(pushStatePath(), onWarn).state
 }
 
 function writeState(file: string, state: PushState): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   const temp = `${file}.${process.pid}.tmp`
-  writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
-  renameSync(temp, file)
+  try {
+    writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+    renameSync(temp, file)
+  } catch (error) {
+    try {
+      unlinkSync(temp)
+    } catch {
+      // Temp file was not created or is already gone.
+    }
+    throw error
+  }
 }
 
-/** Load the state, generating and persisting a VAPID key pair on first use. */
-export function ensurePushState(): PushState {
-  const existing = readPushState()
-  if (existing !== undefined) return existing
-  const file = pushStatePath()
+function sleepSync(ms: number): void {
+  const wait = new Int32Array(new SharedArrayBuffer(4))
+  Atomics.wait(wait, 0, 0, ms)
+}
+
+/** Serialize state mutations across processes sharing one DSH_HOME. */
+function withStateLock<T>(file: string, fn: () => T): T {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const lock = `${file}.lock`
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600)
+      closeSync(fd)
+      break
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code !== 'EEXIST') throw error
+      try {
+        const info = statSync(lock)
+        if (Date.now() - info.mtimeMs > STATE_LOCK_STALE_MS) {
+          unlinkSync(lock)
+          continue
+        }
+      } catch {
+        // The lock disappeared or is unreadable; retry below.
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`推送状态文件被另一个进程占用：${lock}`)
+      }
+      sleepSync(10)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    try {
+      unlinkSync(lock)
+    } catch {
+      // Lock was already removed.
+    }
+  }
+}
+
+function backupInvalidState(file: string, onWarn?: (message: string) => void): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  let backup = `${file}.corrupt-${stamp}-${process.pid}.bak`
+  let counter = 0
+  while (existsSync(backup)) {
+    counter += 1
+    backup = `${file}.corrupt-${stamp}-${process.pid}-${counter}.bak`
+  }
+  renameSync(file, backup)
+  onWarn?.(`notify-plus: 已备份无效的推送状态到 ${backup}`)
+  return backup
+}
+
+function createVapidState(subscriptions: PushSubscriptionRecord[]): PushState {
   const ecdh = createECDH('prime256v1')
   ecdh.generateKeys()
-  const next: PushState = {
+  return {
     version: 1,
     vapid: {
       publicKey: ecdh.getPublicKey().toString('base64url'),
       privateKey: ecdh.getPrivateKey().toString('base64url'),
     },
-    subscriptions: [],
+    subscriptions: subscriptions.slice(-MAX_SUBSCRIPTIONS),
   }
+}
+
+/** Read the state under the lock, repairing a missing/invalid file safely. */
+function readOrRepairLocked(file: string, onWarn?: (message: string) => void): PushState {
+  const loaded = readStateFromDisk(file, onWarn)
+  if (loaded.state !== undefined) return loaded.state
+  // An unreadable file (permission error) must not be replaced blindly.
+  if (!loaded.missing && loaded.reason?.startsWith('读取失败')) {
+    throw new Error(loaded.reason)
+  }
+  if (!loaded.missing) backupInvalidState(file, onWarn)
+  // Keep subscriptions that could still be parsed from a VAPID-invalid file;
+  // a corrupt JSON file has none, but its bytes remain in the backup above.
+  const next = createVapidState(loaded.missing ? [] : loaded.subscriptions)
   writeState(file, next)
-  cached = next
-  cachedFile = file
   return next
 }
 
-/** Forget the in-memory cache; the next access re-reads the state file. */
-export function resetPushStateCache(): void {
-  cached = undefined
-  cachedFile = undefined
+/** Load the state, generating and persisting a VAPID key pair on first use. */
+export function ensurePushState(onWarn?: (message: string) => void): PushState {
+  const file = pushStatePath()
+  return withStateLock(file, () => readOrRepairLocked(file, onWarn))
 }
 
 /**
- * Store (or refresh) a device subscription and persist it.
+ * Compatibility no-op: push state is no longer cached in module memory, so
+ * every read already sees the current file. Kept for callers/tests that reset
+ * state between temporary DSH_HOME switches.
+ */
+export function resetPushStateCache(): void {
+  // Intentionally empty.
+}
+
+/**
+ * Store (or refresh) a device subscription and persist it. The state is
+ * re-read under the cross-process lock so concurrent Hosts cannot lose each
+ * other's subscriptions with an old snapshot.
  * @param input - untrusted subscription JSON.
+ * @param onWarn - optional warning sink for state repair diagnostics.
  * @returns the stored record and the new count, or undefined for an invalid subscription.
  */
-export function addPushSubscription(input: unknown): { subscription: PushSubscriptionRecord; count: number } | undefined {
+export function addPushSubscription(
+  input: unknown,
+  onWarn?: (message: string) => void,
+): { subscription: PushSubscriptionRecord; count: number } | undefined {
   const subscription = normalizeSubscription(input)
   if (subscription === undefined) return undefined
-  const state = ensurePushState()
-  const subscriptions = state.subscriptions.filter(item => item.endpoint !== subscription.endpoint)
-  subscriptions.push(subscription)
-  const next: PushState = { ...state, subscriptions: subscriptions.slice(-MAX_SUBSCRIPTIONS) }
   const file = pushStatePath()
-  writeState(file, next)
-  cached = next
-  cachedFile = file
-  return { subscription, count: next.subscriptions.length }
+  return withStateLock(file, () => {
+    const state = readOrRepairLocked(file, onWarn)
+    const subscriptions = state.subscriptions.filter(item => item.endpoint !== subscription.endpoint)
+    subscriptions.push(subscription)
+    const next: PushState = { ...state, subscriptions: subscriptions.slice(-MAX_SUBSCRIPTIONS) }
+    writeState(file, next)
+    return { subscription, count: next.subscriptions.length }
+  })
 }
 
 /** Remove one subscription by endpoint; returns whether anything changed. */
-export function removePushSubscription(endpoint: string): boolean {
-  const state = readPushState()
-  if (state === undefined) return false
-  const subscriptions = state.subscriptions.filter(item => item.endpoint !== endpoint)
-  if (subscriptions.length === state.subscriptions.length) return false
-  const next: PushState = { ...state, subscriptions }
+export function removePushSubscription(endpoint: string, onWarn?: (message: string) => void): boolean {
   const file = pushStatePath()
-  writeState(file, next)
-  cached = next
-  cachedFile = file
-  return true
+  return withStateLock(file, () => {
+    const loaded = readStateFromDisk(file, onWarn)
+    const state = loaded.state
+    if (state === undefined) return false
+    const subscriptions = state.subscriptions.filter(item => item.endpoint !== endpoint)
+    if (subscriptions.length === state.subscriptions.length) return false
+    writeState(file, { ...state, subscriptions })
+    return true
+  })
 }
 
 /** Stored subscriptions without creating a key pair when none exist yet. */
-export function listPushSubscriptions(): PushSubscriptionRecord[] {
-  return readPushState()?.subscriptions ?? []
+export function listPushSubscriptions(onWarn?: (message: string) => void): PushSubscriptionRecord[] {
+  return readPushState(onWarn)?.subscriptions ?? []
 }
 
 /**
@@ -318,6 +497,7 @@ export function vapidHeaders(endpoint: string, vapid: VapidKeys, now = Date.now(
  * @param vapid - VAPID keys that created the subscription.
  * @param fetchImpl - injectable fetch (tests).
  * @param now - current time in milliseconds (tests).
+ * @param signal - optional cancellation from the owning notification row.
  */
 export async function deliverPush(
   subscription: PushSubscriptionRecord,
@@ -325,7 +505,15 @@ export async function deliverPush(
   vapid: VapidKeys,
   fetchImpl: FetchLike = fetch,
   now = Date.now(),
+  signal?: AbortSignal,
 ): Promise<PushResult> {
+  if (signal?.aborted) {
+    return { endpoint: subscription.endpoint, ok: false, error: 'aborted' }
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), PUSH_REQUEST_TIMEOUT_MS)
+  const onAbort = (): void => controller.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     const body = encryptPushPayload(JSON.stringify(payload), subscription)
     const response = await fetchImpl(subscription.endpoint, {
@@ -338,8 +526,14 @@ export async function deliverPush(
         'Content-Type': 'application/octet-stream',
       },
       body: new Uint8Array(body),
-      signal: AbortSignal.timeout(10_000),
+      signal: controller.signal,
     })
+    // Release the response body even when only its status was needed.
+    try {
+      await response.body?.cancel()
+    } catch {
+      // Already consumed or cancellation unsupported in a test double.
+    }
     return {
       endpoint: subscription.endpoint,
       ok: response.status >= 200 && response.status < 300,
@@ -352,6 +546,9 @@ export async function deliverPush(
       ok: false,
       error: error instanceof Error ? error.message : String(error),
     }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -360,8 +557,10 @@ export async function deliverPush(
  * (HTTP 404/410) are removed; other failures only log so one dead device
  * cannot block the rest. Never call this before checking there are any
  * subscriptions: readPushState is disk-only and does not generate VAPID keys.
+ * Requests run concurrently (bounded) so one slow push service delays only its
+ * own device; the owning row's abort signal cancels outstanding requests.
  * @param payload - notification JSON for the Service Worker.
- * @param options - injectable fetch, logger, clock and skip list for tests;
+ * @param options - injectable fetch, logger, clock, cancellation and skip list for tests;
  *   `skipEndpoints` drops devices whose foreground page already shows the session.
  * @returns one result per subscription attempted.
  */
@@ -372,29 +571,51 @@ export async function sendPushToAll(
     log?: (message: string) => void
     now?: number
     skipEndpoints?: ReadonlySet<string>
+    signal?: AbortSignal
   } = {},
 ): Promise<PushResult[]> {
-  const state = readPushState()
+  const state = readPushState(options.log)
   if (state === undefined || state.subscriptions.length === 0) return []
-  const results: PushResult[] = []
-  for (const subscription of [...state.subscriptions]) {
-    if (options.skipEndpoints?.has(subscription.endpoint)) continue
-    const result = await deliverPush(subscription, payload, state.vapid, options.fetchImpl ?? fetch, options.now)
-    results.push(result)
-    if (!result.ok) {
-      options.log?.(
-        `notify-plus: Web Push 发送失败（${result.status ?? result.error ?? 'unknown'}）`,
+  const targets = [...state.subscriptions].filter(item => !options.skipEndpoints?.has(item.endpoint))
+  if (targets.length === 0) return []
+  const results: Array<PushResult | undefined> = new Array(targets.length)
+  let next = 0
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (options.signal?.aborted) return
+      const index = next
+      next += 1
+      if (index >= targets.length) return
+      const subscription = targets[index]
+      const result = await deliverPush(
+        subscription,
+        payload,
+        state.vapid,
+        options.fetchImpl ?? fetch,
+        options.now,
+        options.signal,
       )
-    }
-    if (result.remove) {
-      try {
-        removePushSubscription(subscription.endpoint)
-      } catch (error) {
+      results[index] = result
+      if (!result.ok) {
         options.log?.(
-          `notify-plus: 清理失效推送订阅失败：${error instanceof Error ? error.message : String(error)}`,
+          `notify-plus: Web Push 发送失败（${result.status ?? result.error ?? 'unknown'}）`,
         )
+      }
+      if (result.remove) {
+        try {
+          removePushSubscription(subscription.endpoint, options.log)
+        } catch (error) {
+          options.log?.(
+            `notify-plus: 清理失效推送订阅失败：${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
       }
     }
   }
-  return results
+  const workers = Array.from(
+    { length: Math.min(PUSH_CONCURRENCY, targets.length) },
+    () => worker(),
+  )
+  await Promise.all(workers)
+  return results.filter((item): item is PushResult => item !== undefined)
 }

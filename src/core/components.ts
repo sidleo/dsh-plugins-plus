@@ -1,11 +1,14 @@
 /**
  * The component table: what each switchable component replaces and how.
  *
- * A component is one Loader row. Its id is `"<built-in row id>-plus"` (the
- * naming rule the user asked for), the row is shipped disabled so a profile
- * turns on exactly the components it wants, and enabling it makes the takeover
- * engine swap the built-in row for this bundle's session-plane pipeline inside
- * the presets the configuration selects.
+ * A component is one Loader row. Components that take over a built-in preset
+ * row are named `"<built-in row id>-plus"`; global feature components
+ * (notify/browser-cookie/session-file-copy) are named after their feature. The
+ * row is shipped disabled so a profile turns on exactly the components it
+ * wants. Enabling a preset component makes the takeover engine swap the
+ * built-in row for this bundle's session-plane pipeline inside the presets the
+ * configuration selects; global-layer components register into the global
+ * layer for every preset and contribute no preset row.
  *
  * Adding a component later means adding one entry here, one row in
  * `cordis.patch.yml`, one export in `package.json` and one UI section — no new

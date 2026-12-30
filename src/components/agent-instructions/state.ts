@@ -9,12 +9,13 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import type { Session, UserMessage } from '@deepseek-ai/dsh-session'
 import type { FileSystem, FsVersion } from '@deepseek-ai/dsh-fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { InstructionScanConfig } from './config.ts'
 import { instructionContentSha1, trimmedInstructionDigest } from './digest.ts'
-import { scanDirectories, scanDisplayBase } from './discovery.ts'
+import { buildScanDirectories, scanDisplayBase } from './discovery.ts'
 import {
   descendantDirsBetween,
+  findProjectRoot,
   globalDisplayPath,
   readCandidateBounded,
   relativeDisplay,
@@ -262,21 +263,27 @@ interface DirectoryScopes {
  * Build the current configuration's baseline directory set in rendering order
  * (broadest first) with per-directory candidate scope keys.
  *
- * The two home layers expose only their fixed `AGENTS.md`, matching what the
- * baseline loader reads; the selectable candidate names apply to project dirs.
+ * The same configurable candidate names apply to every layer, including the
+ * two user-global homes, matching what the baseline loader reads.
  *
  * @param config - normalized plugin configuration.
  * @param cwd - absolute session working directory.
+ * @param projectRoot - already-resolved project root used when scanProject is on.
  * @returns baseline directories with their candidate name lists.
  */
-export function baselineDirectories(config: InstructionScanConfig, cwd: string): DirectoryScopes[] {
+export function baselineDirectories(
+  config: InstructionScanConfig,
+  cwd: string,
+  projectRoot?: string,
+): DirectoryScopes[] {
   const dirs: DirectoryScopes[] = []
-  for (const entry of scanDirectories(config, cwd)) {
+  const candidates = [...config.instructionFileCandidates, ...config.localInstructionFileCandidates]
+  for (const entry of buildScanDirectories(config, cwd, projectRoot)) {
     dirs.push({
       scope: entry.scope,
       dir: entry.dir,
       displayBase: entry.displayBase,
-      candidates: [...config.instructionFileCandidates, ...config.localInstructionFileCandidates],
+      candidates,
     })
   }
   return dirs
@@ -288,7 +295,9 @@ export function baselineDirectories(config: InstructionScanConfig, cwd: string):
  * @param config - normalized plugin configuration.
  * @param versionCache - per-session scope metadata used to skip unchanged reads.
  * @param fileSystem - provider used for current file probes.
- * @param options - authoritative claimed context, pending scope hints, touched paths, and baseline participation.
+ * @param options - current cwd and project root (already resolved by the
+ *   provider-aware caller), authoritative claimed context, pending scope hints,
+ *   touched paths, and baseline participation.
  * @returns rendered context plus deferred cache updates, or undefined when unchanged/unavailable.
  */
 export async function reconcileInstructionContext(
@@ -297,6 +306,8 @@ export async function reconcileInstructionContext(
   versionCache: InstructionVersionCache,
   fileSystem: FileSystem,
   options: {
+    cwd?: string
+    projectRoot?: string
     authorityMessages: readonly UserMessage[]
     scopeMessages: readonly UserMessage[]
     touchedPaths: readonly string[]
@@ -308,8 +319,12 @@ export async function reconcileInstructionContext(
   const session = agent.session
   const effective = visibleInstructionChanges(agent, options.authorityMessages)
   /* v8 ignore next -- normal agents carry an absolute session cwd. */
-  const cwd = session.header.cwd ?? process.cwd()
-  const dirs = baselineDirectories(config, cwd)
+  const cwd = options.cwd ?? session.header.cwd ?? process.cwd()
+  const projectRoot = options.projectRoot
+    ?? (config.scanProject
+      ? await findProjectRoot(cwd, config.projectRootMarkers, fileSystem, options.signal)
+      : resolve(cwd))
+  const dirs = baselineDirectories(config, cwd, projectRoot)
   const baselineScopes = new Set<string>()
   const dirsByScope = new Map<string, DirectoryScopes>()
   for (const dir of dirs) {
@@ -324,40 +339,53 @@ export async function reconcileInstructionContext(
   if (options.includeBaselineScopes) {
     for (const scope of baselineScopes) scopes.add(scope)
   }
+  const candidates = [...config.instructionFileCandidates, ...config.localInstructionFileCandidates]
+  const projectDiscoveryEnabled = config.scanCwd || config.scanProject || config.scanParents
+  const addProjectDirectoryScopes = (directory: string): void => {
+    // Global homes only expose the candidates the current configuration selects
+    // (enumerated in baselineScopes); an old visible candidate whose name was
+    // removed from the configuration is removed below, not probed.
+    if (isUserGlobalDirectory(directory) || !projectDiscoveryEnabled) return
+    // The directory may lie outside the baseline set (e.g. a touched nested
+    // dir). Synthesize its scope using the current scan base.
+    const base = scanDisplayBase(config, cwd, projectRoot)
+    const dir = directory === '.' ? base : join(base, directory)
+    for (const candidate of candidates) {
+      const nextScope = candidateScopeKey(directory, candidate)
+      if (!options.includeBaselineScopes && baselineScopes.has(nextScope)) continue
+      scopes.add(nextScope)
+    }
+    if (!dirsByScope.has(directory)) {
+      dirsByScope.set(directory, { scope: directory, dir, displayBase: base, candidates })
+    }
+  }
   for (const message of options.scopeMessages) {
     /* v8 ignore next -- the plugin passes its workspace-only pending projection. */
     if (!isWorkspaceContextSource(message.source)) continue
     for (const change of workspaceInstructionChanges(message.source)) {
       if (!options.includeBaselineScopes && baselineScopes.has(change.scope)) continue
-      scopes.add(change.scope)
+      addProjectDirectoryScopes(decodeScopeKey(change.scope).directory)
     }
   }
   for (const scope of effective.keys()) {
     if (!options.includeBaselineScopes && baselineScopes.has(scope)) continue
-    const { directory } = decodeScopeKey(scope)
-    if (isUserGlobalDirectory(directory)) scopes.add(scope)
-    else {
-      // The directory may lie outside the baseline set (e.g. a touched nested
-      // dir). Synthesize its scope using the current scan base.
-      const base = scanDisplayBase(config, cwd)
-      const dir = directory === '.' ? base : join(base, directory)
-      for (const candidate of [...config.instructionFileCandidates, ...config.localInstructionFileCandidates]) {
-        scopes.add(candidateScopeKey(directory, candidate))
-      }
-      if (!dirsByScope.has(directory)) {
-        dirsByScope.set(directory, { scope: directory, dir, displayBase: base, candidates: [...config.instructionFileCandidates, ...config.localInstructionFileCandidates] })
-      }
-    }
+    addProjectDirectoryScopes(decodeScopeKey(scope).directory)
   }
-  for (const touchedPath of options.touchedPaths) {
-    for (const dir of descendantDirsBetween(cwd, touchedPath)) {
-      const base = scanDisplayBase(config, cwd)
-      const directory = escapeProjectDisplayPath(relativeDisplay(base, dir) || '.')
-      for (const candidate of [...config.instructionFileCandidates, ...config.localInstructionFileCandidates]) {
-        scopes.add(candidateScopeKey(directory, candidate))
-      }
-      if (!dirsByScope.has(directory)) {
-        dirsByScope.set(directory, { scope: directory, dir, displayBase: base, candidates: [...config.instructionFileCandidates, ...config.localInstructionFileCandidates] })
+  // Dynamic nested discovery only applies while a project-type scan layer is
+  // enabled; disabling cwd/project/parents must stop injecting touched dirs.
+  if (projectDiscoveryEnabled) {
+    for (const touchedPath of options.touchedPaths) {
+      for (const dir of descendantDirsBetween(cwd, touchedPath)) {
+        const base = scanDisplayBase(config, cwd, projectRoot)
+        const directory = escapeProjectDisplayPath(relativeDisplay(base, dir) || '.')
+        for (const candidate of candidates) {
+          const nextScope = candidateScopeKey(directory, candidate)
+          if (!options.includeBaselineScopes && baselineScopes.has(nextScope)) continue
+          scopes.add(nextScope)
+        }
+        if (!dirsByScope.has(directory)) {
+          dirsByScope.set(directory, { scope: directory, dir, displayBase: base, candidates })
+        }
       }
     }
   }
@@ -384,6 +412,13 @@ export async function reconcileInstructionContext(
     const change: AgentInstructionChange = { action: 'remove', scope, path }
     items.push({ change, file: { absolutePath: `removed:${scope}`, displayPath: path, content: '' } })
     versionUpdates.push({ change })
+  }
+  // A previously visible scope that the current configuration no longer
+  // selects (e.g. a candidate removed from the candidate list, or a scan layer
+  // switched off) is removed instead of being probed or left visible forever.
+  for (const [scope, previous] of effective) {
+    if (previous.action === 'remove' || scopes.has(scope) || baselineScopes.has(scope)) continue
+    pushRemoval(scope, previous.path)
   }
 
   const scopesByDirectory = new Map<string, string[]>()
@@ -413,23 +448,25 @@ export async function reconcileInstructionContext(
     const versionUpdateStart = versionUpdates.length
     const addedAbsolutePaths: string[] = []
     const priorVersions = new Map(probedScopes.map(scope => [scope, versions.get(scope)]))
+    const rollbackGroup = (): void => {
+      items.splice(itemStart)
+      versionUpdates.splice(versionUpdateStart)
+      for (const [candidateScope, prior] of priorVersions) {
+        if (prior === undefined) versions.delete(candidateScope)
+        else versions.set(candidateScope, prior)
+      }
+      for (const absolute of addedAbsolutePaths) seenAbsolutePaths.delete(absolute)
+      keptTrimmedByDir.delete(instructionCandidateGroup(directory))
+    }
     for (const scope of probedScopes) {
       const previous = effective.get(scope)
       const { candidateName } = decodeScopeKey(scope)
       const absolutePath = join(entry.dir, candidateName)
       const probe = await statCandidate(absolutePath, fileSystem, options.signal)
       if (probe.kind === 'unavailable') {
-        if (previous === undefined || previous.action === 'remove') continue
-        // Same-directory candidates form one deduplicated authority group. If an
-        // active member cannot be observed, preserve the entire last-good group.
-        items.splice(itemStart)
-        versionUpdates.splice(versionUpdateStart)
-        for (const [candidateScope, prior] of priorVersions) {
-          if (prior === undefined) versions.delete(candidateScope)
-          else versions.set(candidateScope, prior)
-        }
-        for (const absolute of addedAbsolutePaths) seenAbsolutePaths.delete(absolute)
-        keptTrimmedByDir.delete(instructionCandidateGroup(directory))
+        // Same-directory candidates form one deduplicated authority group. If a
+        // member cannot be observed, preserve the entire last-good group.
+        rollbackGroup()
         break
       }
       if (probe.kind === 'absent') {
@@ -472,7 +509,12 @@ export async function reconcileInstructionContext(
         fileSystem,
         options.signal,
       )
-      if (content === undefined) continue
+      if (content === undefined) {
+        // Read availability applies to the whole deduplicated group too: do not
+        // publish a partial batch that could bypass trimmed-content dedup.
+        rollbackGroup()
+        break
+      }
       const currentDigest = instructionContentSha1(content)
       const trimmedDigest = trimmedInstructionDigest(content)
       if (registerKeptTrimmed(directory, trimmedDigest)) {

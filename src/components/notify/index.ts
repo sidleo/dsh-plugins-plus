@@ -30,12 +30,22 @@
  * claims the whole waterfall, so a listener registered after it never sees
  * the request.
  *
- * Subagent sessions (`origin === 'subagent'`) are deliberately silent.
+ * Subagent sessions (`origin === 'subagent'`) are deliberately silent for
+ * turn-end, user-question and approval events alike.
+ *
+ * The Host↔page socket has a heartbeat: each ping must be answered by any
+ * client bytes (the browser's protocol pong). A socket that misses a pong is
+ * excluded from notification-channel counts and focus queries after a short
+ * grace period and destroyed on the next heartbeat, so a half-open page can
+ * never suppress the system-command / phone fallback or hold every focus
+ * query to its 1200 ms timeout. The row's disposer aborts in-flight work,
+ * clears focus timers, kills system-command children and waits for delivery
+ * tasks to settle.
  *
  * @module @sidleo3/dsh-plugins-plus/notify-plus
  */
 
-import { execFile } from 'node:child_process'
+import { execFile, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   appendFileSync,
@@ -52,12 +62,13 @@ import {
   ensurePushState,
   listPushSubscriptions,
   pushStatePath,
+  readPushState,
   sendPushToAll,
   type PushPayload,
 } from './push.ts'
 import { readHostScreenState, shouldSuppressMobilePush, type HostScreenState } from './desktop-state.ts'
 import { SERVICE_WORKER_SOURCE } from './service-worker.ts'
-import { MAX_CLIENT_BUFFER_BYTES, parseClientFrames } from './ws-frames.ts'
+import { MAX_CLIENT_BUFFER_BYTES, MAX_CLIENT_FRAME_BYTES, parseClientFrames } from './ws-frames.ts'
 
 export {
   addPushSubscription,
@@ -109,6 +120,10 @@ const SOUND = 'Glass'
 const COMMAND_TIMEOUT_MS = 5000
 /** Heartbeat interval: keeps idle connections alive and prunes dead ones. */
 const HEARTBEAT_MS = 20_000
+/** How long after a ping an unanswered socket still counts as alive (pongs are immediate). */
+const PONG_GRACE_MS = 2000
+/** Minimum interval between push-state sync replies for repeated hello gestures. */
+const PUSH_SYNC_INTERVAL_MS = 5000
 /** How long a push waits for connected pages to confirm their focused session. */
 const FOCUS_QUERY_TIMEOUT_MS = 1200
 /** Notifications decision log stays small; it is a diagnosis aid only. */
@@ -151,6 +166,15 @@ export function handshakeResponse(key: string): string {
   ].join('\r\n')
 }
 
+/** Encode one server frame from raw payload bytes (server frames are not masked). */
+function encodePayloadFrame(payload: Buffer, opcode: number): Buffer {
+  const head =
+    payload.length < 126
+      ? Buffer.from([0x80 | opcode, payload.length])
+      : Buffer.from([0x80 | opcode, 126, payload.length >> 8, payload.length & 0xff])
+  return Buffer.concat([head, payload])
+}
+
 /**
  * Encode a server frame (RFC 6455 server frames are not masked).
  * Only the <126 and 16-bit length branches are needed: notification bodies
@@ -159,12 +183,103 @@ export function handshakeResponse(key: string): string {
  * @param opcode - 1 = text frame (default), 9 = ping
  */
 export function encodeFrame(text: string, opcode = 0x1): Buffer {
-  const payload = Buffer.from(text, 'utf8')
-  const head =
-    payload.length < 126
-      ? Buffer.from([0x80 | opcode, payload.length])
-      : Buffer.from([0x80 | opcode, 126, payload.length >> 8, payload.length & 0xff])
-  return Buffer.concat([head, payload])
+  return encodePayloadFrame(Buffer.from(text, 'utf8'), opcode)
+}
+
+/** Close frame payload: 16-bit status code plus an optional UTF-8 reason. */
+function closePayload(code: number, reason = ''): Buffer {
+  const text = Buffer.from(reason, 'utf8').subarray(0, 123)
+  const payload = Buffer.alloc(2 + text.length)
+  payload.writeUInt16BE(code, 0)
+  text.copy(payload, 2)
+  return payload
+}
+
+/** Best-effort protocol close: write a close frame (if still open) and end the socket. */
+function closeSocket(socket: SocketLike, code: number, reason = ''): void {
+  try {
+    socket.write(encodePayloadFrame(closePayload(code, reason), 0x8))
+  } catch {
+    // Socket already gone.
+  }
+  try {
+    socket.end()
+  } catch {
+    // Already closed.
+  }
+}
+
+/** Reject an HTTP upgrade with a small plain-text response. */
+function rejectUpgrade(
+  socket: SocketLike,
+  status: number,
+  reason: string,
+  headers: Record<string, string> = {},
+): void {
+  const body = `${status} ${reason}`
+  const lines = [
+    `HTTP/1.1 ${status} ${reason}`,
+    'Connection: close',
+    'Content-Type: text/plain; charset=utf-8',
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
+    '',
+    body,
+  ]
+  try {
+    socket.write(lines.join('\r\n'))
+  } catch {
+    // Socket already gone.
+  }
+  try {
+    socket.end()
+  } catch {
+    // Already closed.
+  }
+}
+
+/** Oversize/malformed subscribe request body marker (mapped to HTTP 413). */
+class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super('请求体过大。')
+    this.name = 'RequestBodyTooLargeError'
+  }
+}
+
+/**
+ * Read a Fetch request body up to `maxBytes`, checking Content-Length first
+ * and cancelling the stream as soon as the accumulated bytes exceed the limit.
+ * Never call `request.text()` first: the carrier buffers up to its global cap,
+ * so decoding the whole body would amplify memory before the limit is known.
+ */
+async function readTextLimited(request: Request, maxBytes: number): Promise<string> {
+  const declared = Number(request.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) throw new RequestBodyTooLargeError()
+  if (request.body === null) return ''
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new RequestBodyTooLargeError()
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(merged)
 }
 
 /** Escape an AppleScript string literal: backslash and double quote. */
@@ -248,6 +363,16 @@ interface PageSocketState {
   client?: string
   /** Accumulated bytes of a client frame not yet complete. */
   buffer: Buffer
+  /** True after a heartbeat ping was sent and until any client bytes arrive. */
+  awaitingPong?: boolean
+  /** When the outstanding ping was sent (ms since epoch). */
+  pingSentAt?: number
+  /** False after a focus query timed out; any client bytes restore it. */
+  focusResponsive?: boolean
+  /** Partial fragmented text message, bounded by MAX_CLIENT_FRAME_BYTES. */
+  fragment?: { chunks: Buffer[]; bytes: number }
+  /** Last time the Host sent notify-push-sync for this socket. */
+  lastPushSyncAt?: number
 }
 
 interface FocusWaiter {
@@ -333,6 +458,15 @@ export function apply(ctx: Context): void {
   const pages = new Map<SocketLike, PageSocketState>()
   /** In-flight "which session is focused?" questions sent to connected pages. */
   const pendingFocus = new Map<string, FocusWaiter>()
+  /** Cancels work owned by this row when the component unmounts. */
+  const lifetime = new AbortController()
+  let disposed = false
+  /** In-flight notification delivery tasks, awaited during disposal. */
+  const inflight = new Set<Promise<void>>()
+  /** System-notification children, killed during disposal. */
+  const children = new Set<ChildProcess>()
+  /** Active focus-query timers, cleared during disposal. */
+  const focusTimers = new Set<ReturnType<typeof setTimeout>>()
 
   const warn = (message: string): void => {
     try {
@@ -342,11 +476,63 @@ export function apply(ctx: Context): void {
     }
   }
 
+  /** A half-open socket stops answering pings; ignore it after the pong grace. */
+  const isPageLive = (state: PageSocketState, now = Date.now()): boolean => {
+    if (state.awaitingPong !== true) return true
+    return now - (state.pingSentAt ?? 0) < PONG_GRACE_MS
+  }
+  const livePages = (now = Date.now()): Array<[SocketLike, PageSocketState]> =>
+    [...pages.entries()].filter(([, state]) => isPageLive(state, now))
+
+  const waitForChild = (child: ChildProcess): Promise<void> => {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+    return new Promise(resolve => {
+      let settled = false
+      const done = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(done, 1000)
+      ;(timer as unknown as { unref?: () => void }).unref?.()
+      child.once('close', done)
+      try {
+        child.kill()
+      } catch {
+        done()
+      }
+    })
+  }
+
+  const disposeLifetime = (): Promise<void> => {
+    if (disposed) return Promise.allSettled([...inflight]).then(() => undefined)
+    disposed = true
+    lifetime.abort()
+    for (const timer of focusTimers) clearTimeout(timer)
+    focusTimers.clear()
+    pendingFocus.clear()
+    const exiting = [...children].map(waitForChild)
+    children.clear()
+    for (const socket of pages.keys()) {
+      try {
+        socket.end()
+      } catch {
+        // Already disconnected.
+      }
+    }
+    pages.clear()
+    return Promise.allSettled([...inflight, ...exiting]).then(() => undefined)
+  }
+  if (typeof (ctx as unknown as { effect?: unknown }).effect === 'function') {
+    ctx.effect(() => () => disposeLifetime(), 'dsh-plugins-plus notify: lifetime')
+  }
+
   /** Send one notification to every subscribed page. */
   const push = (message: unknown): void => {
     const frame = encodeFrame(JSON.stringify(message))
     for (const [socket, state] of pages) {
-      if (state.canNotify === false) continue
+      if (state.canNotify === false || !isPageLive(state)) continue
       try {
         socket.write(frame)
       } catch {
@@ -356,10 +542,11 @@ export function apply(ctx: Context): void {
   }
 
   /** Pages that are allowed to show a page notification (missing hello means old client: yes). */
-  const notifiablePages = (): number => [...pages.values()].filter(state => state.canNotify !== false).length
+  const notifiablePages = (now = Date.now()): number =>
+    livePages(now).filter(([, state]) => state.canNotify !== false).length
   /** Notifiable non-mobile pages: they can display a desktop notification while the phone stays quiet. */
-  const notifiableDesktopPages = (): number =>
-    [...pages.values()].filter(state => state.canNotify !== false && state.mobile !== true).length
+  const notifiableDesktopPages = (now = Date.now()): number =>
+    livePages(now).filter(([, state]) => state.canNotify !== false && state.mobile !== true).length
 
   /**
    * True while the harness will keep working on its own: an active goal whose
@@ -389,30 +576,51 @@ export function apply(ctx: Context): void {
    * is actually in front of the user.
    */
   const checkForegroundFocus = (sessionId: string): Promise<FocusCheckResult> => {
-    const targets = [...pages.entries()].filter(([, state]) => state.focusReady === true)
+    const targets = livePages().filter(
+      ([, state]) => state.focusReady === true && state.focusResponsive !== false,
+    )
     const result: FocusCheckResult = { focused: false, targets: targets.length, replies: [], timedOut: false }
-    if (targets.length === 0) return Promise.resolve(result)
+    if (disposed || lifetime.signal.aborted || targets.length === 0) return Promise.resolve(result)
     return new Promise(resolve => {
       let remaining = targets.length
       let settled = false
       let timer: ReturnType<typeof setTimeout> | undefined
       const ids: string[] = []
+      const replied = new Set<string>()
       const finish = (focused: boolean, timedOut = false): void => {
         if (settled) return
         settled = true
         result.focused = focused
         result.timedOut = timedOut
-        if (timer !== undefined) clearTimeout(timer)
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          focusTimers.delete(timer)
+        }
+        lifetime.signal.removeEventListener('abort', onAbort)
+        if (timedOut) {
+          // A page that cannot answer while its socket is still connected will
+          // not answer the next query either; skip it until it sends any bytes.
+          for (const id of ids) {
+            if (replied.has(id)) continue
+            const waiter = pendingFocus.get(id)
+            const state = waiter === undefined ? undefined : pages.get(waiter.socket)
+            if (state !== undefined) state.focusResponsive = false
+          }
+        }
         for (const id of ids) pendingFocus.delete(id)
         resolve(result)
       }
+      const onAbort = (): void => finish(false, true)
       timer = setTimeout(() => finish(false, true), FOCUS_QUERY_TIMEOUT_MS)
+      focusTimers.add(timer)
+      lifetime.signal.addEventListener('abort', onAbort, { once: true })
       for (const [socket] of targets) {
         const requestId = randomUUID()
         ids.push(requestId)
         pendingFocus.set(requestId, {
           socket,
           onReply: (foreground, activeSessionId) => {
+            replied.add(requestId)
             const matched = foreground && activeSessionId === sessionId
             result.replies.push({ foreground, sessionId: activeSessionId, matched })
             if (matched) {
@@ -426,6 +634,15 @@ export function apply(ctx: Context): void {
         try {
           socket.write(encodeFrame(JSON.stringify({ type: 'notify-focus-query', requestId, sessionId })))
         } catch {
+          pendingFocus.delete(requestId)
+          const state = pages.get(socket)
+          if (state !== undefined) state.focusResponsive = false
+          pages.delete(socket)
+          try {
+            socket.destroy()
+          } catch {
+            // Already gone.
+          }
           remaining -= 1
           if (remaining <= 0) finish(false)
         }
@@ -439,24 +656,27 @@ export function apply(ctx: Context): void {
     body: string
     sessionId?: string
   }): void => {
+    if (disposed) return
     const payload: PushPayload = { ...message, id: randomUUID() }
-    const subscriptions = listPushSubscriptions()
+    const subscriptions = listPushSubscriptions(warn)
     const pageCount = notifiablePages()
     // In-page notifications already respect their own window focus; send them
     // first so a slow/absent focus reply never delays them.
     if (pageCount > 0) push(payload)
     const command = pageCount === 0 ? commandFor(payload) : undefined
     if (subscriptions.length === 0 && command === undefined) return
-    void (async () => {
+    const task = (async () => {
       let focus: FocusCheckResult = { focused: false, targets: 0, replies: [], timedOut: false }
       if (payload.sessionId !== undefined && payload.sessionId.length > 0) {
         focus = await checkForegroundFocus(payload.sessionId)
       }
+      if (disposed) return
       const pageStates = [...pages.values()].map(state => ({
         canNotify: state.canNotify,
         focusReady: state.focusReady === true,
         mobile: state.mobile === true,
         client: state.client,
+        alive: isPageLive(state),
       }))
       if (focus.focused) {
         appendDecision({
@@ -477,17 +697,25 @@ export function apply(ctx: Context): void {
       if (subscriptions.length > 0) {
         const hasDesktopChannel = notifiableDesktopPages() > 0 || command !== undefined
         if (hasDesktopChannel) {
-          hostScreen = await readHostScreenState()
+          hostScreen = await readHostScreenState({ signal: lifetime.signal })
+          if (disposed) return
           suppressedMobile = shouldSuppressMobilePush(hostScreen, hasDesktopChannel)
         }
       }
       const results = subscriptions.length > 0 && !suppressedMobile
-        ? await sendPushToAll(payload, { log: warn })
+        ? await sendPushToAll(payload, { log: warn, signal: lifetime.signal })
         : []
+      if (disposed) return
       if (command !== undefined) {
-        execFile(command.file, command.args, { timeout: COMMAND_TIMEOUT_MS }, error => {
-          if (error) warn(`notify-plus: 系统通知发送失败：${error.message}`)
-        })
+        try {
+          const child = execFile(command.file, command.args, { timeout: COMMAND_TIMEOUT_MS }, error => {
+            children.delete(child)
+            if (error && !disposed) warn(`notify-plus: 系统通知发送失败：${error.message}`)
+          })
+          children.add(child)
+        } catch (error) {
+          warn(`notify-plus: 系统通知发送失败：${(error as { message?: string })?.message ?? String(error)}`)
+        }
       }
       appendDecision({
         title: payload.title,
@@ -507,7 +735,13 @@ export function apply(ctx: Context): void {
         pages: pageStates,
       })
     })().catch(error => {
-      warn(`notify-plus: 通知分发失败：${(error as { message?: string })?.message ?? String(error)}`)
+      if (!disposed) {
+        warn(`notify-plus: 通知分发失败：${(error as { message?: string })?.message ?? String(error)}`)
+      }
+    })
+    inflight.add(task)
+    void task.finally(() => {
+      inflight.delete(task)
     })
   }
 
@@ -545,7 +779,7 @@ export function apply(ctx: Context): void {
       requestBody: 'buffered',
       fetch: async () => {
         try {
-          return json({ ok: true, key: ensurePushState().vapid.publicKey })
+          return json({ ok: true, key: ensurePushState(warn).vapid.publicKey })
         } catch (error) {
           return json({ ok: false, error: messageOf(error) }, 500)
         }
@@ -557,10 +791,7 @@ export function apply(ctx: Context): void {
       requestBody: 'buffered',
       fetch: async request => {
         try {
-          const text = await request.text()
-          if (Buffer.byteLength(text) > MAX_PUSH_BODY_BYTES) {
-            return json({ ok: false, error: '请求体过大。' }, 413)
-          }
+          const text = await readTextLimited(request, MAX_PUSH_BODY_BYTES)
           let body: any
           try {
             body = JSON.parse(text)
@@ -568,10 +799,13 @@ export function apply(ctx: Context): void {
             return json({ ok: false, error: '无效的 JSON。' }, 400)
           }
           const input = body && typeof body === 'object' ? (body.subscription ?? body) : undefined
-          const added = addPushSubscription(input)
+          const added = addPushSubscription(input, warn)
           if (added === undefined) return json({ ok: false, error: '无效的推送订阅。' }, 400)
           return json({ ok: true, count: added.count })
         } catch (error) {
+          if (error instanceof RequestBodyTooLargeError) {
+            return json({ ok: false, error: error.message }, 413)
+          }
           return json({ ok: false, error: messageOf(error) }, 500)
         }
       },
@@ -593,10 +827,11 @@ export function apply(ctx: Context): void {
     if (webServer === undefined || typeof webServer.registerUpgrade !== 'function') return
 
     /** After a successful handshake the socket joins the map and may chat back. */
-    const upgrade = (req: UpgradeRequestLike, socket: SocketLike, _head?: unknown, peer?: unknown): void => {
-      // DSH 0.4 authenticates an upgrade before calling this handler. Older
-      // host-webserver releases ignore route auth, so reuse connection.admit
-      // there instead of leaving the notification channel unauthenticated.
+    const upgrade = (req: UpgradeRequestLike, socket: SocketLike, head?: unknown, peer?: unknown): void => {
+      // DSH 0.3/0.4 authenticate an upgrade before calling this handler and pass
+      // the admitted peer as the 4th argument. 0.1.7/0.2 host-webserver releases
+      // ignore route auth and pass no peer, so reuse connection.admit there
+      // instead of leaving the notification channel unauthenticated.
       if (peer === undefined) {
         let admission: { rejection?: number } | undefined
         try {
@@ -612,63 +847,201 @@ export function apply(ctx: Context): void {
       const rawKey = req.headers['sec-websocket-key']
       const key = Array.isArray(rawKey) ? rawKey[0] : rawKey
       const upgradeHeader = req.headers.upgrade
-      if (typeof key !== 'string' || String(upgradeHeader).toLowerCase() !== 'websocket') {
-        socket.destroy()
+      let keyBytes: Buffer | undefined
+      if (typeof key === 'string') {
+        try {
+          keyBytes = Buffer.from(key.trim(), 'base64')
+        } catch {
+          keyBytes = undefined
+        }
+      }
+      if (
+        typeof key !== 'string'
+        || keyBytes === undefined
+        || keyBytes.length !== 16
+        || String(upgradeHeader).toLowerCase() !== 'websocket'
+      ) {
+        rejectUpgrade(socket, 400, 'Bad Request')
         return
       }
-      socket.write(handshakeResponse(key))
+      const rawVersion = req.headers['sec-websocket-version']
+      const version = Array.isArray(rawVersion) ? rawVersion[0] : rawVersion
+      if (typeof version !== 'string' || !version.split(',').some(value => value.trim() === '13')) {
+        rejectUpgrade(socket, 426, 'Upgrade Required', { 'Sec-WebSocket-Version': '13' })
+        return
+      }
+      socket.write(handshakeResponse(key.trim()))
       socket.setNoDelay?.(true)
-      pages.set(socket, { buffer: Buffer.alloc(0) })
+      const state: PageSocketState = {
+        buffer: Buffer.alloc(0),
+        awaitingPong: false,
+        focusResponsive: true,
+      }
+      pages.set(socket, state)
       socket.on('close', () => pages.delete(socket))
       socket.on('error', () => pages.delete(socket))
-      // Pages only send small masked JSON text frames: a push-endpoint hello
-      // and focus-state replies. Other frames are ignored; close ends the
-      // socket. Frames may arrive split across chunks, so keep the tail.
-      socket.on('data', chunk => {
-        const state = pages.get(socket)
-        if (state === undefined) return
-        state.buffer = Buffer.concat([state.buffer, chunk as Buffer])
-        const parsed = parseClientFrames(state.buffer)
-        if (parsed.oversized || state.buffer.length > MAX_CLIENT_BUFFER_BYTES) {
-          pages.delete(socket)
-          try {
-            socket.destroy()
-          } catch {
-            // Already gone.
+
+      const failSocket = (code: number, reason: string): void => {
+        pages.delete(socket)
+        closeSocket(socket, code, reason)
+      }
+
+      /** Handle one complete text message (after UTF-8 decoding and reassembly). */
+      const handleTextMessage = (payload: Buffer): boolean => {
+        let text: string
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(payload)
+        } catch {
+          failSocket(1007, 'invalid UTF-8')
+          return false
+        }
+        let message: any
+        try {
+          message = JSON.parse(text)
+        } catch {
+          return true
+        }
+        if (!message || typeof message !== 'object') return true
+        if (message.type === 'notify-hello') {
+          const previousEndpoint = state.endpoint
+          const endpoint = typeof message.endpoint === 'string' ? message.endpoint.trim() : ''
+          state.endpoint = endpoint.startsWith('https://') && endpoint.length <= 2048 ? endpoint : undefined
+          state.mobile = message.mobile === true || (message.mobile === undefined && state.endpoint !== undefined)
+          state.focusReady = message.focus === true || message.canNotify !== undefined || endpoint.length > 0
+          state.canNotify = message.canNotify !== false
+          state.client = typeof message.client === 'string' ? message.client.slice(0, 40) : undefined
+          const now = Date.now()
+          const due =
+            state.endpoint !== previousEndpoint
+            || state.lastPushSyncAt === undefined
+            || now - state.lastPushSyncAt >= PUSH_SYNC_INTERVAL_MS
+          if (state.endpoint !== undefined && due) {
+            // Tell the page whether its announced endpoint is still stored and
+            // which VAPID key the Host currently uses; a reset state or rotated
+            // key makes the page re-subscribe instead of keeping pushActive.
+            state.lastPushSyncAt = now
+            try {
+              const pushState = readPushState(warn)
+              const endpointStored = pushState?.subscriptions.some(item => item.endpoint === state.endpoint) ?? false
+              const sync: Record<string, unknown> = { type: 'notify-push-sync', endpointStored }
+              if (pushState !== undefined) sync.key = pushState.vapid.publicKey
+              socket.write(encodeFrame(JSON.stringify(sync)))
+            } catch {
+              // Socket already gone; the next hello retries.
+            }
           }
+          return true
+        }
+        if (message.type === 'notify-focus-state') {
+          const waiter = typeof message.requestId === 'string' ? pendingFocus.get(message.requestId) : undefined
+          if (waiter === undefined || waiter.socket !== socket) return true
+          const activeSessionId = typeof message.sessionId === 'string' ? message.sessionId : undefined
+          waiter.onReply(message.foreground === true, activeSessionId)
+        }
+        return true
+      }
+
+      const onData = (chunk: Buffer): void => {
+        const current = pages.get(socket)
+        if (current === undefined) return
+        // Any client bytes (protocol pong included) prove socket liveness.
+        current.awaitingPong = false
+        current.pingSentAt = undefined
+        current.buffer = Buffer.concat([current.buffer, chunk])
+        const parsed = parseClientFrames(current.buffer)
+        if (parsed.protocolError !== undefined) {
+          failSocket(1002, parsed.protocolError)
           return
         }
-        state.buffer = Buffer.from(parsed.rest)
+        if (parsed.oversized || current.buffer.length > MAX_CLIENT_BUFFER_BYTES) {
+          failSocket(1009, 'message too big')
+          return
+        }
+        current.buffer = Buffer.from(parsed.rest)
         for (const frame of parsed.frames) {
+          if (frame.opcode === 0x1 || frame.opcode === 0x0) {
+            // A text/continuation frame is produced by page JavaScript, not the
+            // network stack: the page can answer focus queries again.
+            current.focusResponsive = true
+          }
           if (frame.opcode === 0x8) {
-            socket.end()
+            if (frame.payload.length === 1) {
+              failSocket(1002, 'invalid close payload')
+              return
+            }
+            pages.delete(socket)
+            try {
+              socket.write(encodePayloadFrame(frame.payload, 0x8))
+            } catch {
+              // Already gone.
+            }
+            try {
+              socket.end()
+            } catch {
+              // Already closed.
+            }
+            return
+          }
+          if (frame.opcode === 0x9) {
+            try {
+              socket.write(encodePayloadFrame(frame.payload, 0xa))
+            } catch {
+              pages.delete(socket)
+              try {
+                socket.destroy()
+              } catch {
+                // Already gone.
+              }
+              return
+            }
             continue
           }
-          if (frame.opcode !== 0x1) continue
-          let message: any
-          try {
-            message = JSON.parse(frame.payload.toString('utf8'))
-          } catch {
+          if (frame.opcode === 0xa) continue
+          if (frame.opcode === 0x2) {
+            failSocket(1003, 'binary frames unsupported')
+            return
+          }
+          if (frame.opcode === 0x1) {
+            if (current.fragment !== undefined) {
+              failSocket(1002, 'unexpected new text message during fragmentation')
+              return
+            }
+            if (frame.fin) {
+              if (!handleTextMessage(frame.payload)) return
+              continue
+            }
+            current.fragment = { chunks: [frame.payload], bytes: frame.payload.length }
             continue
           }
-          if (!message || typeof message !== 'object') continue
-          if (message.type === 'notify-hello') {
-            const endpoint = typeof message.endpoint === 'string' ? message.endpoint : ''
-            state.endpoint = endpoint.startsWith('https://') && endpoint.length <= 2048 ? endpoint : undefined
-            state.mobile = message.mobile === true || (message.mobile === undefined && state.endpoint !== undefined)
-            state.focusReady = message.focus === true || message.canNotify !== undefined || endpoint.length > 0
-            state.canNotify = message.canNotify !== false
-            state.client = typeof message.client === 'string' ? message.client.slice(0, 40) : undefined
-            continue
-          }
-          if (message.type === 'notify-focus-state') {
-            const waiter = typeof message.requestId === 'string' ? pendingFocus.get(message.requestId) : undefined
-            if (waiter === undefined || waiter.socket !== socket) continue
-            const activeSessionId = typeof message.sessionId === 'string' ? message.sessionId : undefined
-            waiter.onReply(message.foreground === true, activeSessionId)
+          if (frame.opcode === 0x0) {
+            const fragment = current.fragment
+            if (fragment === undefined) {
+              failSocket(1002, 'unexpected continuation frame')
+              return
+            }
+            fragment.bytes += frame.payload.length
+            if (fragment.bytes > MAX_CLIENT_FRAME_BYTES) {
+              failSocket(1009, 'message too big')
+              return
+            }
+            fragment.chunks.push(frame.payload)
+            if (frame.fin) {
+              const full = Buffer.concat(fragment.chunks)
+              current.fragment = undefined
+              if (!handleTextMessage(full)) return
+            }
           }
         }
+      }
+
+      // Pages only send small masked JSON text frames plus control frames.
+      // Frames may arrive split across chunks (keep the tail) or in the bytes
+      // already received after the HTTP headers (`head`).
+      socket.on('data', chunk => {
+        const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+        onData(data)
       })
+      if (head instanceof Uint8Array && head.length > 0) onData(Buffer.from(head))
     }
 
     /** Service Worker script: push display + notification click handling. */
@@ -689,8 +1062,10 @@ export function apply(ctx: Context): void {
       const text = JSON.stringify({
         pages: notifiablePages(),
         desktopPages: notifiableDesktopPages(),
-        pushSubscriptions: listPushSubscriptions().length,
-        focusPages: [...pages.values()].filter(state => state.focusReady === true).length,
+        pushSubscriptions: listPushSubscriptions(warn).length,
+        focusPages: livePages().filter(
+          ([, state]) => state.focusReady === true && state.focusResponsive !== false,
+        ).length,
       })
       response.writeHead(200, {
         'content-type': 'application/json; charset=utf-8',
@@ -701,42 +1076,81 @@ export function apply(ctx: Context): void {
     }
 
     const register = (): (() => void) => {
-      const disposeUpgrade = webServer.registerUpgrade!({ path: SOCKET_PATH, handler: upgrade })
-      const disposeStatus = webServer.register({
-        kind: 'exact',
-        path: STATUS_PATH,
-        handler: status,
-        auth: 'anonymous',
-      })
-      const disposeServiceWorker = webServer.register({
-        kind: 'exact',
-        path: SW_PATH,
-        handler: serviceWorker,
-        auth: 'anonymous',
-      })
-      const heartbeat = setInterval(() => {
-        for (const socket of pages.keys()) {
+      const disposers: Array<() => void> = []
+      let heartbeat: ReturnType<typeof setInterval> | undefined
+      try {
+        disposers.push(webServer.registerUpgrade!({ path: SOCKET_PATH, handler: upgrade }))
+        disposers.push(webServer.register({
+          kind: 'exact',
+          path: STATUS_PATH,
+          handler: status,
+          auth: 'anonymous',
+        }))
+        disposers.push(webServer.register({
+          kind: 'exact',
+          path: SW_PATH,
+          handler: serviceWorker,
+          auth: 'anonymous',
+        }))
+        const interval = setInterval(() => {
+          const now = Date.now()
+          for (const [socket, state] of pages) {
+            if (state.awaitingPong === true) {
+              // The previous ping was never answered: the peer is gone or frozen.
+              pages.delete(socket)
+              try {
+                socket.destroy()
+              } catch {
+                // Already gone.
+              }
+              continue
+            }
+            state.awaitingPong = true
+            state.pingSentAt = now
+            try {
+              socket.write(encodePayloadFrame(Buffer.alloc(0), 0x9))
+            } catch {
+              pages.delete(socket)
+              try {
+                socket.destroy()
+              } catch {
+                // Already gone.
+              }
+            }
+          }
+        }, HEARTBEAT_MS)
+        ;(interval as unknown as { unref?: () => void }).unref?.()
+        heartbeat = interval
+        disposers.push(() => clearInterval(interval))
+        return () => {
+          for (const dispose of disposers.reverse()) {
+            try {
+              dispose()
+            } catch {
+              // A route may already be withdrawn by its owner.
+            }
+          }
+          disposers.length = 0
+          for (const socket of [...pages.keys()]) {
+            try {
+              socket.end()
+            } catch {
+              // Already disconnected.
+            }
+          }
+          pages.clear()
+        }
+      } catch (error) {
+        // Roll back registrations acquired before the failure.
+        for (const dispose of disposers.reverse()) {
           try {
-            socket.write(encodeFrame('', 0x9))
+            dispose()
           } catch {
-            pages.delete(socket)
+            // Best-effort rollback.
           }
         }
-      }, HEARTBEAT_MS)
-      ;(heartbeat as unknown as { unref?: () => void }).unref?.()
-      return () => {
-        disposeUpgrade()
-        disposeStatus()
-        disposeServiceWorker()
-        clearInterval(heartbeat)
-        for (const socket of pages.keys()) {
-          try {
-            socket.end()
-          } catch {
-            // Already disconnected.
-          }
-        }
-        pages.clear()
+        if (heartbeat !== undefined) clearInterval(heartbeat)
+        throw error
       }
     }
 
@@ -776,6 +1190,16 @@ export function apply(ctx: Context): void {
     }
   }
 
+  /** Subagent sessions stay silent on every channel (turn end, questions, approvals). */
+  const isSubagentAgent = (agent: any): boolean => {
+    try {
+      const session = sessionOf(agent)
+      return session?.header?.origin === 'subagent'
+    } catch {
+      return false
+    }
+  }
+
   /** A notification failure only logs: an observer must not throw into the loop. */
   const guard = (label: string, run: () => void): void => {
     try {
@@ -801,7 +1225,9 @@ export function apply(ctx: Context): void {
           title,
           sessionId: session?.id,
           action: 'skipped-active-goal',
-          focusPages: [...pages.values()].filter(state => state.focusReady === true).length,
+          focusPages: livePages().filter(
+            ([, state]) => state.focusReady === true && state.focusResponsive !== false,
+          ).length,
         })
         return
       }
@@ -817,6 +1243,7 @@ export function apply(ctx: Context): void {
     'user-questions/request',
     (request: any, next: () => unknown) => {
       guard('用户提问', () => {
+        if (isSubagentAgent(request?.agent)) return
         const question = request?.questions?.[0]
         if (!question) return
         send({
@@ -835,6 +1262,7 @@ export function apply(ctx: Context): void {
     'approval/request',
     (request: any, next: () => unknown) => {
       guard('审批', () => {
+        if (isSubagentAgent(request?.agent)) return
         const text = pickLocalized(request?.displayReason) ?? request?.reason ?? request?.toolName
         send({
           title: '需要你的确认',

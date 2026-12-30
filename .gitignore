@@ -5,6 +5,7 @@ dist/
 .DS_Store
 *.log
 .dsh-types/
+.llm-wiki/
 
 # Generated evidence from the scratch-profile E2E runs (scripts/e2e/run-e2e.mjs
 # and run-deny-check.mjs rewrite these on every run; the harness itself is

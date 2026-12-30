@@ -25,6 +25,8 @@ export interface AgentPresetInventoryEntry {
   readonly id: string
   /** Display name the preset published. */
   readonly name?: string
+  /** Description the preset published. */
+  readonly description?: string
   /** Whether a session naming no preset composes this one. */
   readonly isDefault: boolean
   /** Why the preset's rows cannot be read; absent when they can. */
@@ -81,7 +83,7 @@ export interface PresetComposition {
   readonly displayName?: string
   readonly description?: string
   /** Whether a session naming no preset composes this one. */
-  readonly isDefault: boolean
+  readonly isDefault?: boolean
   /** Why the preset's rows cannot be read, when the registry says so. */
   readonly broken?: string
   /** The shipped lower-layer config, or `{}` when the layer declares none. */
@@ -144,7 +146,7 @@ export async function readCompositions(ctx: Context): Promise<PresetComposition[
       rowId: entry.options.id,
       displayName: meta?.name,
       description: meta?.description,
-      isDefault: meta?.isDefault === true,
+      isDefault: meta?.isDefault,
       broken: meta?.broken,
       inherited,
       override,
@@ -183,7 +185,8 @@ interface RosterEntry {
   id: string
   name?: string
   description?: string
-  isDefault: boolean
+  /** Absent when only `list()` answered and the default could not be known. */
+  isDefault?: boolean
   broken?: string
 }
 
@@ -195,6 +198,7 @@ async function rosterOf(registry: AgentPresetsLike | undefined): Promise<RosterE
     return inventory.map(item => ({
       id: item.id,
       name: item.name,
+      description: item.description,
       isDefault: item.isDefault === true,
       broken: item.broken,
     }))
@@ -203,7 +207,9 @@ async function rosterOf(registry: AgentPresetsLike | undefined): Promise<RosterE
   }
   try {
     const presets = await registry.list()
-    return presets.map(item => ({ id: item.id, name: item.name, description: item.description, isDefault: false, broken: item.broken }))
+    // `list()` does not report which preset is the default; leave it unknown
+    // instead of pretending every preset is a non-default.
+    return presets.map(item => ({ id: item.id, name: item.name, description: item.description, broken: item.broken }))
   } catch {
     return []
   }

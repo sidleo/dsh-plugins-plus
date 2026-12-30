@@ -13,7 +13,7 @@
  *   node scripts/e2e/run-global-components.mjs [--cli <dsh>] [--keep]
  *
  * DSH_CLI is also honored. On macOS the desktop app's bundled CLI is preferred
- * when it exists; pass --cli to test the ~/.local CLI instead.
+ * when it exists; pass --cli (or set DSH_CLI) to test another CLI installation.
  */
 
 import { spawn, spawnSync } from 'node:child_process'
@@ -186,6 +186,51 @@ function upgrade(path, headers = {}) {
 
 let PORT = 0
 let BASE = ''
+let cleaned = false
+
+/** Stop the server process group, wait for it, and remove the throwaway home. */
+async function cleanup(reason) {
+  if (cleaned) return
+  cleaned = true
+  if (child?.pid) {
+    try { process.kill(-child.pid, 'SIGTERM') } catch { /* already gone */ }
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      try {
+        process.kill(child.pid, 0)
+      } catch {
+        break
+      }
+      await sleep(100)
+    }
+    try { process.kill(-child.pid, 'SIGKILL') } catch { /* already gone */ }
+    await sleep(200)
+    if (reason !== 'finally') console.error(`  · teardown (${reason}): dsh pid ${child.pid} stopped`)
+  }
+  if (!keep && DSH_HOME) {
+    try { rmSync(DSH_HOME, { recursive: true, force: true }) } catch { /* best-effort */ }
+  } else if (DSH_HOME) {
+    console.log(`kept ${DSH_HOME}`)
+  }
+}
+
+let interrupted = false
+const onSignal = name => {
+  if (interrupted) return
+  interrupted = true
+  console.error(`\nglobal-components e2e: ${name} — tearing down`)
+  void cleanup(name).finally(() => process.exit(name === 'SIGINT' ? 130 : 143))
+}
+process.on('SIGINT', () => onSignal('SIGINT'))
+process.on('SIGTERM', () => onSignal('SIGTERM'))
+process.on('uncaughtException', error => {
+  console.error(`global-components e2e: uncaught ${error?.stack ?? error}`)
+  void cleanup('uncaughtException').finally(() => process.exit(1))
+})
+process.on('unhandledRejection', error => {
+  console.error(`global-components e2e: unhandled rejection ${error?.stack ?? error}`)
+  void cleanup('unhandledRejection').finally(() => process.exit(1))
+})
 
 try {
   DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-global-e2e-'))
@@ -435,15 +480,5 @@ try {
   if (log) console.error(`LOG TAIL:\n${log.split('\n').slice(-50).join('\n')}`)
   process.exitCode = 1
 } finally {
-  if (child?.pid) {
-    for (const signal of ['SIGTERM', 'SIGKILL']) {
-      try { process.kill(-child.pid, signal) } catch { /* already gone */ }
-      await sleep(signal === 'SIGTERM' ? 800 : 200)
-    }
-  }
-  if (!keep && DSH_HOME) {
-    try { rmSync(DSH_HOME, { recursive: true, force: true }) } catch { /* best-effort */ }
-  } else if (DSH_HOME) {
-    console.log(`kept ${DSH_HOME}`)
-  }
+  await cleanup('finally')
 }

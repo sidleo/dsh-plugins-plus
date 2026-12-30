@@ -163,12 +163,11 @@ export function startSessionFileCopy(ctx) {
   const contextMenus = ctx.get('contextMenus')
   if (!slots) return null
   if (!contextMenus) {
-    // `deliverables.file.actions` and `contextMenus` are 0.4-era client
-    // contracts; older hosts do not have the file context menu service.
-    console.warn('[dsh-plugins-plus] session-file-copy-plus requires DSH 0.4 or newer')
+    // `contextMenus` and `deliverables.file.actions` exist in DSH 0.3.0-rc.1+
+    // and 0.4; only a genuinely older host lacks the file context-menu service.
+    console.warn('[dsh-plugins-plus] session-file-copy-plus: contextMenus client service unavailable — copy entry points disabled')
     return () => {}
   }
-  const locale = ctx.get('locale')
   let stopped = false
   const disposers = []
   const track = dispose => {
@@ -182,12 +181,53 @@ export function startSessionFileCopy(ctx) {
     disposers.push(dispose)
   }
 
-  if (locale && typeof locale.register === 'function') {
-    track(locale.register(NS, { zh, en }))
+  // The locale service may arrive late or be replaced (plugin reload); follow
+  // it and keep our dictionary registration owned by its current lifetime.
+  let activeLocale
+  let localeDisposer
+  const readLocale = () => {
+    try {
+      return ctx.get('locale')
+    } catch {
+      return undefined
+    }
   }
-  const t = locale && typeof locale.bind === 'function'
-    ? locale.bind(NS)
-    : key => (zh[key] || key)
+  const syncLocale = () => {
+    if (stopped) return
+    const locale = readLocale()
+    if (locale === activeLocale) return
+    try {
+      localeDisposer?.()
+    } catch {}
+    localeDisposer = undefined
+    activeLocale = undefined
+    if (!locale || typeof locale.register !== 'function') return
+    try {
+      const dispose = locale.register(NS, { zh, en })
+      activeLocale = locale
+      if (typeof dispose === 'function') localeDisposer = dispose
+    } catch {
+      // A duplicate registration means another copy already owns this namespace.
+      activeLocale = locale
+    }
+  }
+  const t = (key, params) => {
+    const locale = readLocale()
+    if (locale && typeof locale.bind === 'function') {
+      try {
+        const translated = locale.bind(NS)(key, params)
+        if (typeof translated === 'string') return translated
+      } catch {}
+    }
+    return zh[key] || key
+  }
+  syncLocale()
+  let offLocale
+  if (typeof ctx.on === 'function') {
+    try {
+      offLocale = ctx.on('internal/service', name => { if (name === 'locale') syncLocale() })
+    } catch {}
+  }
 
   track(slots.inject('contextMenu.icon', () => {
     const dispose = slots.register({
@@ -205,8 +245,16 @@ export function startSessionFileCopy(ctx) {
     order: 150,
     resolve: (target, signal) => {
       if (signal.aborted) return []
-      const { sessionId, path } = target
+      const { sessionId, path, hostId } = target
+      // Copying puts the file on the OS that runs the Host desktop; a file on a
+      // remote execution host is not on that machine, so offer nothing there.
+      if (hostId !== undefined) return []
       if (typeof sessionId !== 'string' || typeof path !== 'string' || path.length === 0) return []
+      // DSH 0.4's inline FileReference target omits hostId; consult the Session's
+      // workingDirectoryHost so remote sessions are hidden there too. When the
+      // client cannot read that projection (older Host), keep the item: 0.3 has
+      // no execution-host concept and the Host still rejects non-local sessions.
+      if (sessionExecutionHostId(ctx, sessionId) !== undefined) return []
       return [{
         id: 'copyFile',
         icon: { key: ICON_KEY },
@@ -237,6 +285,16 @@ export function startSessionFileCopy(ctx) {
 
   return () => {
     stopped = true
+    if (typeof offLocale === 'function') {
+      try {
+        offLocale()
+      } catch {}
+    }
+    try {
+      localeDisposer?.()
+    } catch {}
+    localeDisposer = undefined
+    activeLocale = undefined
     for (let index = disposers.length - 1; index >= 0; index -= 1) {
       try {
         disposers[index]()
@@ -246,4 +304,27 @@ export function startSessionFileCopy(ctx) {
     }
     disposers.length = 0
   }
+}
+
+/**
+ * Resolve the Session's active non-local execution host id, when the client has
+ * the Session Controller projection; undefined means local or unknown.
+ * @param ctx - client plugin context.
+ * @param sessionId - Session whose file target was clicked.
+ */
+function sessionExecutionHostId(ctx, sessionId) {
+  try {
+    const sessions = ctx.get('sessions')
+    if (!sessions || typeof sessions.binding !== 'function') return undefined
+    const binding = sessions.binding(sessionId)
+    const projections = binding && binding.session && binding.session.projections
+    const face = projections && typeof projections.faceOf === 'function'
+      ? projections.faceOf('workingDirectoryHost')
+      : undefined
+    const host = face && typeof face.getSnapshot === 'function' ? face.getSnapshot() : undefined
+    if (host && typeof host.id === 'string' && host.id.length > 0) return host.id
+  } catch {
+    // Older/partial clients: no execution-host projection, treat as local.
+  }
+  return undefined
 }

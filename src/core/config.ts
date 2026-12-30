@@ -11,9 +11,10 @@
  * Volatile placement is constrained by schemastery: a volatile field must sit
  * at a fixed object path and must NOT be nested inside another volatile field
  * ("volatile fields require a fixed object path without an enclosing volatile
- * field"). The schema therefore marks exactly three nodes volatile — the two
- * global preset fields and the whole `components` subtree — and leaves every
- * field beneath them plain.
+ * field"). The schema marks the six top-level fixed nodes volatile — the two
+ * global preset fields, the two hidden migration markers, the hidden takeover
+ * baseline, and the whole `components` subtree — and leaves every field beneath
+ * them plain.
  *
  * @module @sidleo3/dsh-plugins-plus/config
  */
@@ -62,13 +63,13 @@ export interface AgentInstructionsConfig extends ComponentCommonConfig {
   readonly localInstructionFileCandidates: readonly string[]
   /** Directory entries that mark a project root while walking upward. */
   readonly projectRootMarkers: readonly string[]
-  /** Harness home holding the fixed user-global instruction file. */
+  /** Harness home holding user-global instruction files; the default placeholder follows DSH_HOME. */
   readonly dshHome: string
-  /** Shared agents home holding the fixed user-global instruction file. */
+  /** Shared agents home holding user-global instruction files; the default placeholder follows DSH_AGENTS_HOME. */
   readonly agentsHome: string
-  /** UTF-8 byte budget for one rendered instruction batch. */
+  /** UTF-8 byte budget for one rendered instruction batch; 0 disables rendering. */
   readonly maxBytes: number
-  /** Maximum bytes read from one instruction file. */
+  /** Maximum bytes read from one instruction file; 0 disables file loading. */
   readonly maxSourceBytes: number
 }
 
@@ -161,6 +162,13 @@ export interface PluginsPlusConfig {
    * still import `~/.dsh/browser-plus/settings.json` once.
    */
   readonly legacyBrowserImport: VolatileRef<string>
+  /**
+   * Hidden per-profile takeover baseline serialized by `takeover.ts` (the
+   * shipped row hashes and gate ownership the engine observed on its last
+   * write). Used for three-way merging across restarts and DSH upgrades; it is
+   * internal state and is deliberately not part of {@link PluginsPlusSnapshot}.
+   */
+  readonly takeoverBaseline: VolatileRef<string>
 }
 
 const DEFAULT_INSTRUCTION_FILE_CANDIDATES = ['AGENTS.md', 'CLAUDE.md']
@@ -245,6 +253,7 @@ export const Config = z.object({
   presets: z.array(z.string()).default([]).volatile(),
   legacyImport: z.string().default('').hidden().volatile(),
   legacyBrowserImport: z.string().default('').hidden().volatile(),
+  takeoverBaseline: z.string().default('').hidden().volatile(),
   components: z
     .object({
       'agent-instructions-plus': z.object({
@@ -354,6 +363,18 @@ export function readSnapshot(config: PluginsPlusConfig | undefined): PluginsPlus
   }
 }
 
+/**
+ * Read the internal takeover baseline without exposing it in the public
+ * configuration snapshot. Missing or non-string values read as empty.
+ * @param config - the core row's resolved config.
+ * @returns the serialized per-profile baseline, or `''`.
+ */
+export function readTakeoverBaseline(config: PluginsPlusConfig | undefined): string {
+  if (config === undefined) return ''
+  const value = readConfigValue(config.takeoverBaseline, '')
+  return typeof value === 'string' ? value : ''
+}
+
 /** Narrow an unknown value to a preset selection mode. */
 export function normalizePresetsMode(value: unknown): PresetsMode {
   return value === 'all' || value === 'none' || value === 'list' ? value : 'list'
@@ -376,18 +397,27 @@ export function normalizePresetList(value: unknown): string[] {
 
 const RESERVED_PATH_SEGMENTS = new Set(['', '.', '..'])
 
-/** Keep usable candidate names: non-empty, no path separators, no dot segments. */
+/**
+ * Keep usable candidate names: non-empty, no path separators, no dot segments.
+ * An explicit empty array is preserved (it disables that candidate list); only
+ * a missing or non-array value falls back to the defaults.
+ */
 function normalizeCandidates(value: unknown, fallback: readonly string[]): string[] {
   if (!Array.isArray(value)) return [...fallback]
-  const cleaned = value
+  return value
     .filter((entry): entry is string => typeof entry === 'string')
     .map(entry => entry.trim())
     .filter(entry => entry.length > 0 && !RESERVED_PATH_SEGMENTS.has(entry) && !/[\\/]/.test(entry))
-  return cleaned.length > 0 ? cleaned : [...fallback]
 }
 
-function normalizePositiveNumber(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
+/**
+ * Normalize a byte budget. A non-negative integer is kept — `0` disables the
+ * layer (the instruction files/render code treat `<= 0` as disabled) — while
+ * negative, fractional, NaN/infinite, or non-number values fall back to the
+ * default.
+ */
+function normalizeByteBudget(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback
 }
 
 /**
@@ -494,8 +524,8 @@ export function normalizeComponents(value: unknown): ComponentsConfig {
         typeof instructions.agentsHome === 'string' && instructions.agentsHome.trim().length > 0
           ? instructions.agentsHome.trim()
           : instructionDefaults.agentsHome,
-      maxBytes: normalizePositiveNumber(instructions.maxBytes, instructionDefaults.maxBytes),
-      maxSourceBytes: normalizePositiveNumber(instructions.maxSourceBytes, instructionDefaults.maxSourceBytes),
+      maxBytes: normalizeByteBudget(instructions.maxBytes, instructionDefaults.maxBytes),
+      maxSourceBytes: normalizeByteBudget(instructions.maxSourceBytes, instructionDefaults.maxSourceBytes),
     },
     'skill-filesystem-plus': {
       ...normalizeScanLayers(skills),

@@ -92,8 +92,9 @@ select.bpInput { max-width:260px }
         body = await res.json();
       } catch {}
       if (!res.ok || (body && body.ok === false)) {
-        const error = new Error((body && body.error) || ('HTTP ' + res.status));
+        const error = new Error((body && (body.error || body.message)) || ('HTTP ' + res.status));
         error.status = res.status;
+        if (body && body.state && typeof body.state === 'object') error.state = body.state;
         throw error;
       }
       return body;
@@ -124,6 +125,14 @@ select.bpInput { max-width:260px }
 
     function fmtNum(value) {
       return typeof value === 'number' && Number.isFinite(value) ? String(value) : '—';
+    }
+
+    /** 可解释的 Cookie 读取跳过原因；未知原因原样显示。 */
+    function skippedReasonLabel(reason) {
+      if (reason === 'undecryptable') return '无法解密';
+      if (reason === 'bad-host-hash') return '主机校验不匹配';
+      if (reason.startsWith('unknown-version:')) return '不支持的加密版本 ' + reason.slice('unknown-version:'.length);
+      return reason;
     }
 
     function bridgeSourceLabel(source) {
@@ -201,13 +210,46 @@ select.bpInput { max-width:260px }
       return keys.some((key) => draft[key] !== savedDraft[key]);
     }
 
+    /** Read an optional Cordis service without treating absence as an error. */
+    function getOptionalService(ctx, name) {
+      try {
+        return ctx.get(name);
+      } catch {
+        return undefined;
+      }
+    }
+
+    /** Subscribe to an optional service appearing, disappearing, or being replaced. */
+    function useService(ctx, name) {
+      const [service, setService] = React.useState(() => getOptionalService(ctx, name));
+      React.useEffect(() => {
+        const read = () => {
+          const next = getOptionalService(ctx, name);
+          setService((current) => (current === next ? current : next));
+        };
+        read();
+        if (typeof ctx.on !== 'function') return undefined;
+        let off;
+        try {
+          off = ctx.on('internal/service', (changed) => { if (changed === name) read(); });
+        } catch {
+          return undefined;
+        }
+        return typeof off === 'function' ? () => { off(); } : undefined;
+      }, [ctx, name]);
+      return service;
+    }
+
     /** Subscribe to the core row's configuration form. */
     function useCoreForm(ctx) {
-      const forms = ctx.get('configForms');
+      const forms = useService(ctx, 'configForms');
       const form = React.useMemo(() => (forms ? forms.get(CORE_ROW_ID) : undefined), [forms]);
       const [snapshot, setSnapshot] = React.useState(() => (form ? form.getSnapshot() : undefined));
       React.useEffect(() => {
-        if (!form) return undefined;
+        if (!form) {
+          setSnapshot(undefined);
+          return undefined;
+        }
         setSnapshot(form.getSnapshot());
         return form.subscribe(() => setSnapshot(form.getSnapshot()));
       }, [form]);
@@ -335,11 +377,19 @@ select.bpInput { max-width:260px }
       const [actionErr, setActionErr] = React.useState('');
       const [disabled, setDisabled] = React.useState(false);
       const stateRequestSeq = React.useRef(0);
+      const draftDirty = React.useRef(false);
 
       // Re-seed the draft whenever the accepted configuration moves (our own
-      // save, a write from another surface, or the first read landing).
+      // save, a write from another surface, or the first read landing), unless
+      // the user has local edits that would be overwritten.
       React.useEffect(() => {
-        if (savedSettings) setDraft(draftFromSettings(savedSettings));
+        if (!savedSettings) return;
+        const next = draftFromSettings(savedSettings);
+        setDraft((current) => {
+          if (current && draftDirty.current && isDraftDirty(current, next)) return current;
+          draftDirty.current = false;
+          return next;
+        });
       }, [revision, snapshot && snapshot.status]);
 
       // First load, then silent status refresh every 4 seconds. A silent refresh
@@ -364,7 +414,7 @@ select.bpInput { max-width:260px }
             setDisabled(false);
             setLoadErr('');
           } catch (error) {
-            if (!alive) return;
+            if (!alive || seq !== stateRequestSeq.current) return;
             if (error && error.status === 404) {
               setState(null);
               setDisabled(true);
@@ -396,18 +446,26 @@ select.bpInput { max-width:260px }
         }
       }, []);
 
-      const patchDraft = (part) => setDraft((current) => (current ? { ...current, ...part } : current));
+      const patchDraft = (part) => {
+        draftDirty.current = true;
+        setDraft((current) => (current ? { ...current, ...part } : current));
+      };
 
       const reload = () =>
         run(
           'reload',
           async () => {
             const seq = ++stateRequestSeq.current;
-            const next = await api('/state?refresh=1');
-            if (seq !== stateRequestSeq.current) return;
-            setState(next);
-            setDisabled(false);
-            setLoadErr('');
+            try {
+              const next = await api('/state?refresh=1');
+              if (seq !== stateRequestSeq.current) return;
+              setState(next);
+              setDisabled(false);
+              setLoadErr('');
+            } catch (error) {
+              if (seq !== stateRequestSeq.current) return;
+              throw error;
+            }
           },
           setLoadErr,
         );
@@ -416,7 +474,19 @@ select.bpInput { max-width:260px }
         run(
           name || action,
           async () => {
-            const res = await post('/action', { action });
+            let res;
+            try {
+              res = await post('/action', { action });
+            } catch (error) {
+              // 后台操作取消/组件停止时会以 ok:false 连同最新 state 返回；
+              // 先把状态同步到页面，再把原因交给 report 展示。
+              if (error && error.state && typeof error.state === 'object') {
+                stateRequestSeq.current += 1;
+                setState(error.state);
+                setDisabled(false);
+              }
+              throw error;
+            }
             stateRequestSeq.current += 1;
             if (res && res.state) {
               setState(res.state);
@@ -454,14 +524,23 @@ select.bpInput { max-width:260px }
               setNotice('');
               return;
             }
+            draftDirty.current = false;
+            const latest = form.getSnapshot();
+            const latestSettings = latest && latest.value && latest.value.components
+              && typeof latest.value.components[COMPONENT_ID] === 'object'
+              ? latest.value.components[COMPONENT_ID]
+              : null;
+            if (latestSettings) setDraft(draftFromSettings(latestSettings));
             setSaveErr('');
             setNotice('设置已保存');
+            const seq = ++stateRequestSeq.current;
             try {
-              stateRequestSeq.current += 1;
               const next = await api('/state?refresh=1');
+              if (seq !== stateRequestSeq.current) return;
               setState(next);
               setDisabled(false);
             } catch (error) {
+              if (seq !== stateRequestSeq.current) return;
               if (error && error.status === 404) {
                 setState(null);
                 setDisabled(true);
@@ -481,6 +560,7 @@ select.bpInput { max-width:260px }
       const jar = state && state.jar && typeof state.jar === 'object' ? state.jar : null;
       const lastInject = state && state.lastInject && typeof state.lastInject === 'object' ? state.lastInject : null;
       const activeSource = state && state.activeSource && typeof state.activeSource === 'object' ? state.activeSource : null;
+      const sourceError = state && typeof state.sourceError === 'string' && state.sourceError ? state.sourceError : '';
       const browsers = state && Array.isArray(state.browsers) ? state.browsers : [];
       const installed = browsers.filter((browser) => browser && browser.installed === true);
       const autoInjectOn = Boolean(settings && settings.autoInject === true);
@@ -525,6 +605,10 @@ select.bpInput { max-width:260px }
       const sourceLabel = activeSource && activeSource.label ? String(activeSource.label) : '';
       const fallbackSourceLabel = settings ? String(settings.browser || 'auto') + (settings.profile ? ' / ' + settings.profile : '') : '';
       const keychain = platform && platform.keychain ? String(platform.keychain) : 'unknown';
+      const jarError = jar && typeof jar.error === 'string' && jar.error ? jar.error : '';
+      const jarSkipped = jar && Array.isArray(jar.skipped)
+        ? jar.skipped.filter((item) => item && typeof item.reason === 'string' && typeof item.count === 'number' && item.count > 0)
+        : [];
 
       const head = props.head === false
         ? null
@@ -710,6 +794,7 @@ select.bpInput { max-width:260px }
           }),
         ),
         e(Hint, { text: '当前来源：' + (sourceLabel || fallbackSourceLabel || '尚未扫描') }),
+        sourceError ? e(Hint, { tone: 'warn', text: '当前来源不可用：' + sourceError }) : null,
         currentBrowser && currentBrowser.dataDir ? e(Hint, { text: '数据目录：' + currentBrowser.dataDir }) : null,
         keychain === 'denied'
           ? e(Hint, { tone: 'warn', text: '钥匙串访问被拒绝：请在系统钥匙串弹窗中点「允许」，然后点「重新扫描」。' })
@@ -881,7 +966,17 @@ select.bpInput { max-width:260px }
                 : null,
             )
           : e(Hint, { text: '尚未读取 Cookie；点「立即同步并注入」会读取并注入，也可点「仅注入」复用现有 jar。' }),
-        jar && jar.error ? e(Hint, { tone: 'error', text: 'jar 读取失败：' + jar.error }) : null,
+        jar && jar.loaded && jarError
+          ? e(Hint, { tone: 'warn', text: '上次读取失败，以下 Cookie 统计为缓存数据：' + jarError })
+          : jar && jarError
+            ? e(Hint, { tone: 'error', text: 'jar 读取失败：' + jarError })
+            : null,
+        jarSkipped.length
+          ? e(Hint, {
+              tone: 'warn',
+              text: '部分 Cookie 未读取（已跳过）：' + jarSkipped.map((item) => skippedReasonLabel(item.reason) + '×' + item.count).join('，'),
+            })
+          : null,
         e(
           'div',
           { className: 'bpRow' },

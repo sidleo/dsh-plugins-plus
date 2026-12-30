@@ -24,6 +24,7 @@ import type {
 import {
   effectivePresetSelection,
   normalizeParentDirs,
+  readTakeoverBaseline,
   readSnapshot,
 } from './config.ts'
 import type { ReconcileReport } from './takeover.ts'
@@ -73,9 +74,18 @@ export class PluginsPlusService extends Service {
     this.config = config
   }
 
-  /** Attach the engine's entry points; called once by the core row. */
-  attachEngine(hooks: EngineHooks): void {
+  /**
+   * Attach the engine's entry points; called once by the core row.
+   * @returns a disposer that detaches these hooks only if they are still current.
+   */
+  attachEngine(hooks: EngineHooks): () => void {
     this.hooks = hooks
+    let detached = false
+    return () => {
+      if (detached) return
+      detached = true
+      if (this.hooks === hooks) this.hooks = undefined
+    }
   }
 
   /** Ask the engine for a pass soon (debounced); a no-op without an engine. */
@@ -94,6 +104,15 @@ export class PluginsPlusService extends Service {
     return readSnapshot(this.config)
   }
 
+  /**
+   * Read the internal three-way takeover baseline. Deliberately not part of
+   * {@link snapshot}, so the public `/status` config never exposes it.
+   * @returns serialized per-profile baseline, or `''`.
+   */
+  baselineRaw(): string {
+    return readTakeoverBaseline(this.config)
+  }
+
   /** @returns every component this bundle ships, mounted or not. */
   componentView(ids: readonly string[]): ComponentView[] {
     const snapshot = this.snapshot()
@@ -109,14 +128,14 @@ export class PluginsPlusService extends Service {
     })
   }
 
-  /** @returns the ids of the components whose activator row is loaded. */
+  /** @returns a snapshot copy of the ids whose activator row is loaded. */
   mountedComponents(): ReadonlySet<string> {
-    return this.mountedIds
+    return new Set(this.mountedIds)
   }
 
-  /** @returns the ids of the components that mounted at least once in this process. */
+  /** @returns a snapshot copy of the ids that mounted at least once in this process. */
   everMountedComponents(): ReadonlySet<string> {
-    return this.everMountedIds
+    return new Set(this.everMountedIds)
   }
 
   /**

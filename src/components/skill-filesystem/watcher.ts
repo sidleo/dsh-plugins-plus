@@ -19,9 +19,11 @@
  *    does not exist yet (a `.claude/skills` directory the user has not created)
  *    is therefore picked up when it appears, without polling the whole tree.
  *
- * Events are coalesced per microtask batch into one invalidation. A watcher
- * that fails (or whose root disappears) is marked unhealthy and re-armed, so a
- * transient failure does not silently end change detection.
+ * Roots are retained per observation owner (a workspace cwd), reference
+ * counted across owners, and evicted least-recently-used when `maxProjects`
+ * owners are active. A failed watcher stays tracked and is retried on the next
+ * successful discovery; events are coalesced per microtask batch into one
+ * invalidation.
  *
  * @module @sidleo3/skill-filesystem-plus/watcher
  */
@@ -38,7 +40,7 @@ export interface WatchConfig {
   stabilityThresholdMs: number
   /** Poll / probe interval, in milliseconds. */
   pollIntervalMs: number
-  /** Upper bound on simultaneously watched roots. */
+  /** Upper bound on simultaneously tracked observation owners (workspaces). */
   maxProjects: number
   /** Follow symlinked roots. */
   followSymlinks: boolean
@@ -78,6 +80,8 @@ interface RootState {
   unhealthy: boolean
   /** Pending open/rewatch, so concurrent callers share one attempt. */
   opening?: Promise<void>
+  /** A rewatch task is already queued for this state. */
+  rewatchQueued?: boolean
 }
 
 /** Logger seam; the host passes its Cordis logger, tests may omit it. */
@@ -88,71 +92,155 @@ export interface WatchLogger {
 /**
  * Watch a changing set of skill roots and invalidate once per change batch.
  *
- * The caller re-reports the current root list on every discovery, and this
- * manager attaches, detaches, and re-arms watchers to match. It never reads
- * skill content itself — invalidation only asks the registry to rebuild.
+ * Each `observeRoots` call reports the roots used by one discovery owner
+ * (normally the workspace cwd). An owner's set replaces its previous set;
+ * roots still referenced by another owner stay watched, so concurrent
+ * workspaces do not tear down each other's watchers. It never reads skill
+ * content itself — invalidation only asks the registry to rebuild.
  */
 export class SkillWatcher {
   private readonly states = new Map<string, RootState>()
+  private readonly owners = new Map<string, Set<string>>()
+  private readonly refs = new Map<string, number>()
   private readonly config: WatchConfig
   private closing = false
   private invalidationQueued = false
-  /** Roots deferred because `maxProjects` was already reached. */
-  private deferred: string[] = []
+  private queue: Promise<void> = Promise.resolve()
+  private disposal: Promise<void> | undefined
+  private readonly lifecycle = new AbortController()
 
   constructor(
     private readonly invalidate: () => void,
     private readonly logger: WatchLogger | undefined,
     config: Partial<WatchConfig> = {},
   ) {
-    this.config = { ...DEFAULT_WATCH_CONFIG, ...config }
+    const requested = config.maxProjects ?? DEFAULT_WATCH_CONFIG.maxProjects
+    const maxProjects = Number.isFinite(requested) && requested >= 1
+      ? Math.floor(requested)
+      : DEFAULT_WATCH_CONFIG.maxProjects
+    this.config = { ...DEFAULT_WATCH_CONFIG, ...config, maxProjects }
   }
 
   /**
-   * Attach watchers to exactly `roots`.
+   * Report the current roots for one observation owner.
    *
-   * Roots that dropped out of the list are released, and newly reported ones
-   * are attached — so a config change that redefines the scan layers takes
-   * effect without a restart.
+   * Roots removed from this owner's set are released when no other owner
+   * references them; newly referenced roots are watched (or retried when a
+   * previous open failed). Returns false when at least one watcher could not
+   * be opened, so discovery can be marked incomplete and retried.
    *
    * @param roots - absolute skill root paths to observe.
+   * @param owner - observation owner (e.g. workspace cwd); distinct owners keep
+   *   their roots alive until `maxProjects` is exceeded.
+   * @returns whether every root in this observation is watched.
    */
-  async observeRoots(roots: readonly string[]): Promise<void> {
-    if (this.closing) return
-    const wanted = new Set(roots)
-    for (const [path, state] of [...this.states]) {
-      if (wanted.has(path)) continue
-      this.states.delete(path)
-      await this.closeHandle(state)
+  observeRoots(roots: readonly string[], owner = 'default'): Promise<boolean> {
+    if (this.closing) return Promise.resolve(true)
+    const normalized = [...new Set(roots.filter(path => typeof path === 'string' && path.length > 0))]
+    return this.enqueue(() => this.applyObservation(normalized, owner))
+  }
+
+  /** Release every watcher and stop observing; resolves after all handles close. */
+  dispose(): Promise<void> {
+    if (this.disposal !== undefined) return this.disposal
+    this.closing = true
+    this.lifecycle.abort(new Error('skill-filesystem-plus watcher disposed'))
+    this.disposal = this.enqueue(async () => {
+      const states = [...this.states.values()]
+      this.states.clear()
+      this.owners.clear()
+      this.refs.clear()
+      await Promise.all(states.map(state => this.closeHandle(state)))
+    })
+    return this.disposal
+  }
+
+  /** Whether a host filesystem path can change one of the watched skill roots. */
+  isSkillPath(targetPath: string): boolean {
+    const target = resolve(targetPath)
+    for (const root of this.states.keys()) {
+      if (isPotentialSkillPath(root, target)) return true
     }
-    // Anything deferred last round gets another chance once capacity frees up.
-    const queue = [...new Set([...this.deferred, ...roots])]
-    this.deferred = []
-    for (const path of queue) {
-      if (this.closing) return
-      if (this.states.has(path)) continue
-      if (this.states.size >= this.config.maxProjects) {
-        this.deferred.push(path)
-        continue
-      }
-      const state: RootState = { path, unhealthy: false }
-      this.states.set(path, state)
+    return false
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task)
+    this.queue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  private async applyObservation(roots: string[], owner: string): Promise<boolean> {
+    if (this.closing) return true
+    const next = new Set(roots)
+    const previous = this.owners.get(owner) ?? new Set<string>()
+    const closingStates: RootState[] = []
+    for (const path of next) {
+      if (!previous.has(path)) this.retain(path)
+    }
+    for (const path of previous) {
+      if (!next.has(path)) this.release(path, closingStates)
+    }
+    // Re-insert the owner so Map order tracks recency for LRU eviction.
+    this.owners.delete(owner)
+    this.owners.set(owner, next)
+    let evicted = false
+    while (this.owners.size > this.config.maxProjects) {
+      const oldest = this.owners.keys().next()
+      if (oldest.done) break
+      if (oldest.value === owner) break
+      const dropped = this.owners.get(oldest.value) ?? new Set<string>()
+      this.owners.delete(oldest.value)
+      for (const path of dropped) this.release(path, closingStates)
+      evicted = true
+    }
+    if (closingStates.length > 0) {
+      await Promise.all(closingStates.map(state => this.closeHandle(state)))
+    }
+    if (evicted) this.queueInvalidation()
+    let complete = true
+    await Promise.all([...next].map(async path => {
+      const state = this.states.get(path)
+      if (state === undefined) return
       try {
-        await this.ensureWatcher(state)
-      } catch { /* recorded unhealthy; a rewatch is scheduled */ }
+        if (state.handle === undefined || state.unhealthy) await this.ensureWatcher(state)
+      } catch (error) {
+        complete = false
+        state.unhealthy = true
+        if (!this.closing) {
+          this.logger?.warn(`skill-filesystem-plus: failed to watch ${state.path}: ${messageOf(error)}`)
+        }
+      }
+    }))
+    return complete
+  }
+
+  private retain(path: string): void {
+    const count = (this.refs.get(path) ?? 0) + 1
+    this.refs.set(path, count)
+    if (count === 1 && !this.states.has(path)) {
+      this.states.set(path, { path, unhealthy: false })
     }
   }
 
-  /** Release every watcher and stop observing. */
-  async dispose(): Promise<void> {
-    this.closing = true
-    const states = [...this.states.values()]
-    this.states.clear()
-    this.deferred = []
-    await Promise.all(states.map(state => this.closeHandle(state)))
+  private release(path: string, closingStates: RootState[]): void {
+    const count = (this.refs.get(path) ?? 1) - 1
+    if (count > 0) {
+      this.refs.set(path, count)
+      return
+    }
+    this.refs.delete(path)
+    const state = this.states.get(path)
+    if (state === undefined) return
+    this.states.delete(path)
+    closingStates.push(state)
   }
 
   private async closeHandle(state: RootState): Promise<void> {
+    const opening = state.opening
+    if (opening !== undefined) {
+      try { await opening } catch { /* failed open left no handle */ }
+    }
     const handle = state.handle
     state.handle = undefined
     state.anchor = undefined
@@ -164,27 +252,43 @@ export class SkillWatcher {
     }
   }
 
-  /** Open (or re-open) the watcher for one root, retrying until stable. */
-  private async ensureWatcher(state: RootState): Promise<void> {
+  /** Open (or re-open) the watcher for one root, sharing one in-flight attempt. */
+  private ensureWatcher(state: RootState): Promise<void> {
     if (state.opening !== undefined) return state.opening
+    if (this.closing || this.states.get(state.path) !== state) return Promise.resolve()
     const opening = this.openStableWatcher(state)
     state.opening = opening
-    try {
-      await opening
-    } finally {
+    const settle = (): void => {
       if (state.opening === opening) state.opening = undefined
     }
+    void opening.then(settle, settle)
+    return opening.then(undefined, (error: unknown) => {
+      state.unhealthy = true
+      throw error
+    })
   }
 
   private async openStableWatcher(state: RootState): Promise<void> {
-    while (!this.closing && this.states.has(state.path)) {
+    while (!this.closing && this.states.get(state.path) === state) {
       const mode = await resolveWatchMode(state.path, this.config.followSymlinks)
+      if (this.closing || this.states.get(state.path) !== state) return
       const handle = mode.kind === 'ancestor'
         ? this.openAncestorProbe(state, mode)
         : await this.openRootWatcher(state, mode)
+      // Closing or a root removal can win while the watcher is being opened.
+      // Never attach an orphan handle nobody would close.
+      if (this.closing || this.states.get(state.path) !== state) {
+        await closeQuietly(handle)
+        return
+      }
       // The path can change while opening (a missing root appears, or a live
       // root disappears). Keep the handle only if the mode is still current.
-      if (sameMode(mode, await resolveWatchMode(state.path, this.config.followSymlinks))) {
+      const current = await resolveWatchMode(state.path, this.config.followSymlinks)
+      if (this.closing || this.states.get(state.path) !== state) {
+        await closeQuietly(handle)
+        return
+      }
+      if (sameMode(mode, current)) {
         state.handle = handle
         // Events arrive against the watched (real) path, so record it.
         state.anchor = mode.kind === 'root' ? mode.anchor : undefined
@@ -212,16 +316,18 @@ export class SkillWatcher {
     try {
       current = await resolveWatchMode(state.path, this.config.followSymlinks)
     } catch (error) {
-      if (!this.closing && this.states.has(state.path)) this.onWatcherError(state, error)
+      if (!this.closing && this.states.get(state.path) === state) this.onWatcherError(state, error)
       return
     }
-    if (this.closing || !this.states.has(state.path) || sameMode(mode, current)) return
+    if (this.closing || this.states.get(state.path) !== state || sameMode(mode, current)) return
     this.queueInvalidation()
     state.unhealthy = true
-    await this.rewatch(state)
+    this.scheduleRewatch(state)
   }
 
   private async openRootWatcher(state: RootState, mode: { kind: 'root'; anchor: string }): Promise<WatchHandle> {
+    const signal = this.lifecycle.signal
+    if (signal.aborted) throw signal.reason ?? new Error('skill-filesystem-plus watcher disposed')
     const watcher = chokidar.watch(mode.anchor, {
       persistent: true,
       ignoreInitial: true,
@@ -239,13 +345,20 @@ export class SkillWatcher {
     let settle: () => void = () => {}
     const settled = new Promise<void>(res => { settle = res })
     let rejected: unknown
+    const onAbort = (): void => {
+      if (!ready) {
+        rejected = signal.reason ?? new Error('skill-filesystem-plus watcher disposed')
+        settle()
+      }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
     watcher.on('error', (error: unknown) => {
       if (!ready) {
         rejected = error
         settle()
         return
       }
-      if (!this.closing && this.states.has(state.path)) this.onWatcherError(state, error)
+      if (!this.closing && this.states.get(state.path) === state) this.onWatcherError(state, error)
     })
     watcher.once('ready', () => {
       ready = true
@@ -254,13 +367,26 @@ export class SkillWatcher {
     for (const event of ['add', 'addDir', 'change', 'unlink', 'unlinkDir'] as const) {
       watcher.on(event, (path: string) => { this.onWatchEvent(state, mode, event, path) })
     }
-    const handle: WatchHandle = { close: () => watcher.close() }
+    const handle: WatchHandle = {
+      close: () => {
+        const closing = watcher.close()
+        // Chokidar v5 close() removes every listener. A write-settle poll that
+        // finishes afterwards can still stat a file that teardown is deleting
+        // (Windows reports EPERM) and emit 'error' with no listener, which Node
+        // rethrows as an uncaught exception. Keep a sink across the close.
+        watcher.on('error', () => {})
+        return closing
+      },
+    }
     try {
       await settled
       if (rejected !== undefined) throw rejected
+      if (signal.aborted) throw signal.reason ?? new Error('skill-filesystem-plus watcher disposed')
     } catch (error) {
       await closeQuietly(handle)
       throw error
+    } finally {
+      signal.removeEventListener('abort', onAbort)
     }
     return handle
   }
@@ -271,7 +397,7 @@ export class SkillWatcher {
     event: string,
     path: string,
   ): void {
-    if (this.closing || !this.states.has(state.path)) return
+    if (this.closing || this.states.get(state.path) !== state) return
     // Filter against the WATCHED path, not the configured one: when the root
     // traverses a symlink these differ, and using `state.path` would reject
     // every event.
@@ -282,25 +408,40 @@ export class SkillWatcher {
     if (target === mode.anchor && event === 'unlinkDir') {
       // The root itself vanished: re-resolve from an ancestor next time.
       state.unhealthy = true
-      void this.rewatch(state)
+      this.scheduleRewatch(state)
     }
   }
 
   private onWatcherError(state: RootState, error: unknown): void {
-    if (this.closing) return
+    if (this.closing || this.states.get(state.path) !== state) return
     this.logger?.warn(`skill-filesystem-plus: watcher for ${state.path} failed: ${messageOf(error)}`)
     state.unhealthy = true
     this.queueInvalidation()
-    void this.rewatch(state)
+    this.scheduleRewatch(state)
   }
 
-  /** Replace a failed watcher without letting one attempt block the next. */
-  private async rewatch(state: RootState): Promise<void> {
-    if (this.closing || !this.states.has(state.path)) return
-    await this.closeHandle(state)
-    try {
-      await this.ensureWatcher(state)
-    } catch { /* stays unhealthy; the next event retries */ }
+  /**
+   * Replace a failed watcher. Runs on the serialized queue so a second error or
+   * discovery cannot interleave a close with an open. A failure leaves the
+   * state unhealthy and in place; the next discovery retries `ensureWatcher`.
+   */
+  private scheduleRewatch(state: RootState): void {
+    if (this.closing || this.states.get(state.path) !== state || state.rewatchQueued === true) return
+    state.rewatchQueued = true
+    void this.enqueue(async () => {
+      state.rewatchQueued = false
+      if (this.closing || this.states.get(state.path) !== state) return
+      await this.closeHandle(state)
+      if (this.closing || this.states.get(state.path) !== state) return
+      try {
+        await this.ensureWatcher(state)
+      } catch (error) {
+        state.unhealthy = true
+        if (!this.closing) {
+          this.logger?.warn(`skill-filesystem-plus: failed to watch ${state.path}: ${messageOf(error)}`)
+        }
+      }
+    })
   }
 
   /** Coalesce a burst of events into one invalidation. */
@@ -394,6 +535,14 @@ function isRelevantEvent(root: string, event: string, path: string): boolean {
     return segments[0].endsWith('.md')
   }
   return segments.length === 2 && segments[1] === 'SKILL.md' && event !== 'addDir' && event !== 'unlinkDir'
+}
+
+/** Whether `path` is a skill entry directly under `root` (matching discovery). */
+function isPotentialSkillPath(root: string, path: string): boolean {
+  const segments = containedSegments(resolve(root), path)
+  if (segments === undefined || segments.length === 0 || segments.length > 2) return false
+  if (segments[0].startsWith('.')) return false
+  return segments.length === 1 ? segments[0].endsWith('.md') : segments[1] === 'SKILL.md'
 }
 
 /** Path segments of `path` below `root`, or undefined when outside it. */

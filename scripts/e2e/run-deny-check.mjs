@@ -49,6 +49,11 @@ for (let index = 2; index < process.argv.length; index += 1) {
 const PROFILE_DIR = join(DSH_HOME, 'profiles', opts.profile)
 const BASE = `http://127.0.0.1:${opts.port}`
 const results = []
+let before = null
+let child
+let profileDirty = false
+let stopPromise
+let restorePromise
 
 function record(id, title, status, evidence = '') {
   results.push({ id, title, status, evidence: String(evidence).replace(/\s+/g, ' ').trim() })
@@ -77,6 +82,76 @@ function portFree(port) {
 
 const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms))
 
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Stop the detached dsh process group and wait until the pid is gone. */
+function stopChild(reason) {
+  if (stopPromise !== undefined) return stopPromise
+  stopPromise = (async () => {
+    if (child?.pid === undefined) return
+    const pid = child.pid
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      try { process.kill(-pid, signal) } catch { /* gone */ }
+      try { process.kill(pid, signal) } catch { /* gone */ }
+      const deadline = Date.now() + (signal === 'SIGTERM' ? 3000 : 2000)
+      while (Date.now() < deadline) {
+        if (!isAlive(pid)) break
+        await sleep(100)
+      }
+      if (!isAlive(pid)) break
+    }
+    child = undefined
+    console.log(`  · teardown (${reason}): dsh pid ${pid} stopped`)
+  })()
+  return stopPromise
+}
+
+/** Put the scratch profile back: revoke the pre-fix exemption, reinstall this repo, clean TMP. */
+function restoreProfile(reason, { recordResults = false } = {}) {
+  if (restorePromise !== undefined) return restorePromise
+  restorePromise = (async () => {
+    if (!profileDirty) {
+      try {
+        rmSync(TMP, { recursive: true, force: true })
+      } catch {
+        /* best-effort */
+      }
+      return
+    }
+    if (recordResults) console.log('\n5. restore the scratch profile')
+    else console.error(`deny-check: restoring scratch profile (${reason})`)
+    run('dsh', ['plugin', '--profile', opts.profile, 'revoke-version', `${PKG}@0.1.5`, '--dsh-version', '0.2.0-rc.1'])
+    const back = run('dsh', ['plugin', '--profile', opts.profile, 'add', `link:${REPO}`])
+    try {
+      rmSync(TMP, { recursive: true, force: true })
+    } catch {
+      /* best-effort */
+    }
+    if (recordResults) {
+      record('C1', 'the current repo is installed again', back.status === 0 ? 'pass' : 'fail',
+        `exit=${back.status} :: ${back.out.split('\n').filter(Boolean).slice(-2).join(' | ').slice(0, 300)}`)
+      const after = readFileSync(join(PROFILE_DIR, 'package.json'), 'utf8')
+      record('C2', 'profile package.json points back at this repo', after.includes(`link:${REPO}`) ? 'pass' : 'fail',
+        `dependency=${JSON.parse(after).dependencies?.[PKG]}`)
+      const exemption = existsSync(join(PROFILE_DIR, 'compatibility.json')) ? readFileSync(join(PROFILE_DIR, 'compatibility.json'), 'utf8') : 'absent'
+      record('C3', 'no version exemption is left behind', /0\.1\.5/.test(exemption) ? 'fail' : 'pass', `compatibility.json=${exemption.trim() || 'empty'}`)
+      const patchNow = existsSync(join(PROFILE_DIR, 'cordis.patch.yml')) ? readFileSync(join(PROFILE_DIR, 'cordis.patch.yml'), 'utf8') : ''
+      record('C4', 'profile patch untouched by this run', patchNow === before?.patch ? 'pass' : 'fail',
+        patchNow === before?.patch ? `entries unchanged (${(patchNow.match(/^- id:/gm) ?? []).length})` : `before=${before?.patch.length}B after=${patchNow.length}B`)
+    } else {
+      console.error(`deny-check: restore ${back.status === 0 ? 'completed' : `FAILED (exit ${back.status})`}`)
+    }
+  })()
+  return restorePromise
+}
+
 async function main() {
   mkdirSync(REPORT_DIR, { recursive: true })
   if (['desktop', 'web'].includes(opts.profile)) guard(`refusing to run against real profile "${opts.profile}"`)
@@ -87,7 +162,7 @@ async function main() {
   }
   if (!(await portFree(opts.port))) guard(`port ${opts.port} is already in use`)
 
-  const before = {
+  before = {
     packageJson: readFileSync(join(PROFILE_DIR, 'package.json'), 'utf8'),
     patch: existsSync(join(PROFILE_DIR, 'cordis.patch.yml')) ? readFileSync(join(PROFILE_DIR, 'cordis.patch.yml'), 'utf8') : '',
     compatibility: existsSync(join(PROFILE_DIR, 'compatibility.json')) ? readFileSync(join(PROFILE_DIR, 'compatibility.json'), 'utf8') : undefined,
@@ -107,22 +182,8 @@ async function main() {
   record('A1', `pre-fix manifest built from git ${PRE_FIX_REV}`, 'pass',
     `peers=${JSON.stringify(peers)} (linked to the current lib/)`)
 
-  let child
-  const cleanup = async reason => {
-    if (child?.pid === undefined) return
-    for (const signal of ['SIGTERM', 'SIGKILL']) {
-      for (const target of [-child.pid, child.pid]) {
-        try { process.kill(target, signal) } catch { /* gone */ }
-      }
-      if (!spawnSync('sh', ['-c', `ps -p ${child.pid} >/dev/null`]).status) break
-      await sleep(1500)
-    }
-    const pid = child.pid
-    child = undefined
-    process.stdout.write(`  · teardown (${reason}): dsh pid ${pid} killed\n`)
-  }
-
   try {
+    profileDirty = true
     // ── the install gate ─────────────────────────────────────────────
     process.stdout.write('\n1. the install gate refuses the incompatible manifest\n')
     const rejected = run('dsh', ['plugin', '--profile', opts.profile, 'add', `link:${TMP}`])
@@ -192,24 +253,17 @@ async function main() {
       record('B3', 'settings namespace check skipped', 'fail', 'no token → no authenticated call')
     }
 
-    await cleanup('denial reproduced')
+    await stopChild('denial reproduced')
   } finally {
-    await cleanup('finally')
-
-    // ── restore ──────────────────────────────────────────────────────
-    process.stdout.write('\n5. restore the scratch profile\n')
-    run('dsh', ['plugin', '--profile', opts.profile, 'revoke-version', `${PKG}@0.1.5`, '--dsh-version', '0.2.0-rc.1'])
-    const back = run('dsh', ['plugin', '--profile', opts.profile, 'add', `link:${REPO}`])
-    record('C1', 'the current repo is installed again', back.status === 0 ? 'pass' : 'fail',
-      `exit=${back.status} :: ${back.out.split('\n').filter(Boolean).slice(-2).join(' | ').slice(0, 300)}`)
-    const after = readFileSync(join(PROFILE_DIR, 'package.json'), 'utf8')
-    record('C2', 'profile package.json points back at this repo', after.includes(`link:${REPO}`) ? 'pass' : 'fail',
-      `dependency=${JSON.parse(after).dependencies?.[PKG]}`)
-    const exemption = existsSync(join(PROFILE_DIR, 'compatibility.json')) ? readFileSync(join(PROFILE_DIR, 'compatibility.json'), 'utf8') : 'absent'
-    record('C3', 'no version exemption is left behind', /0\.1\.5/.test(exemption) ? 'fail' : 'pass', `compatibility.json=${exemption.trim() || 'empty'}`)
-    const patchNow = existsSync(join(PROFILE_DIR, 'cordis.patch.yml')) ? readFileSync(join(PROFILE_DIR, 'cordis.patch.yml'), 'utf8') : ''
-    record('C4', 'profile patch untouched by this run', patchNow === before.patch ? 'pass' : 'fail',
-      patchNow === before.patch ? `entries unchanged (${(patchNow.match(/^- id:/gm) ?? []).length})` : `before=${before.patch.length}B after=${patchNow.length}B`)
+    await stopChild('finally')
+    await restoreProfile('finally', { recordResults: true })
+    if (!profileDirty) {
+      try {
+        rmSync(TMP, { recursive: true, force: true })
+      } catch {
+        /* best-effort */
+      }
+    }
   }
 
   const failed = results.filter(result => result.status === 'fail')
@@ -255,5 +309,28 @@ async function rpc(method, args, cookie) {
   return { httpStatus: response.status, text, json }
 }
 
-process.on('SIGINT', () => process.exit(130))
+let shuttingDown = false
+function shutdown(name, code) {
+  if (shuttingDown) return
+  shuttingDown = true
+  if (name !== 'SIGINT' && name !== 'SIGTERM') console.error(`deny-check: ${name} — tearing down`)
+  void (async () => {
+    try {
+      await stopChild(name)
+      await restoreProfile(name)
+    } finally {
+      process.exit(code)
+    }
+  })()
+}
+process.on('SIGINT', () => shutdown('SIGINT', 130))
+process.on('SIGTERM', () => shutdown('SIGTERM', 143))
+process.on('uncaughtException', error => {
+  console.error(`deny-check: uncaught ${error?.stack ?? error}`)
+  shutdown('uncaughtException', 1)
+})
+process.on('unhandledRejection', error => {
+  console.error(`deny-check: unhandled rejection ${error?.stack ?? error}`)
+  shutdown('unhandledRejection', 1)
+})
 await main()

@@ -15,7 +15,7 @@ import { existsSync } from 'node:fs'
 
 export type HostScreenState = 'locked' | 'unlocked' | 'unknown'
 
-type CommandRunner = (file: string, args: string[]) => Promise<string>
+type CommandRunner = (file: string, args: string[], signal?: AbortSignal) => Promise<string>
 
 export interface HostScreenProbeOptions {
   /** Defaults to the running process platform. */
@@ -24,14 +24,16 @@ export interface HostScreenProbeOptions {
   env?: NodeJS.ProcessEnv
   /** Test seam replacing the child-process runner. */
   run?: CommandRunner
+  /** Cancels an in-flight probe (the child process is killed on abort). */
+  signal?: AbortSignal
 }
 
-function runFile(file: string, args: string[]): Promise<string> {
+function runFile(file: string, args: string[], signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       file,
       args,
-      { encoding: 'utf8', timeout: 1500, windowsHide: true, maxBuffer: 1024 * 1024 },
+      { encoding: 'utf8', timeout: 1500, windowsHide: true, maxBuffer: 1024 * 1024, signal },
       (error, stdout) => {
         if (error) reject(error)
         else resolve(stdout)
@@ -81,20 +83,21 @@ export async function readHostScreenState(options: HostScreenProbeOptions = {}):
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
   const run = options.run ?? runFile
+  const signal = options.signal
   try {
     if (platform === 'darwin') {
       const ioreg = existsSync('/usr/sbin/ioreg') ? '/usr/sbin/ioreg' : 'ioreg'
-      return parseMacScreenState(await run(ioreg, ['-n', 'Root', '-d1']))
+      return parseMacScreenState(await run(ioreg, ['-n', 'Root', '-d1'], signal))
     }
     if (platform === 'win32') {
       return parseWindowsScreenState(
-        await run('tasklist', ['/FI', 'IMAGENAME eq LogonUI.exe', '/NH', '/FO', 'CSV']),
+        await run('tasklist', ['/FI', 'IMAGENAME eq LogonUI.exe', '/NH', '/FO', 'CSV'], signal),
       )
     }
     if (platform === 'linux') {
       const session = env.XDG_SESSION_ID?.trim() || 'self'
       return parseLinuxScreenState(
-        await run('loginctl', ['show-session', session, '-p', 'LockedHint', '--value']),
+        await run('loginctl', ['show-session', session, '-p', 'LockedHint', '--value'], signal),
       )
     }
   } catch {

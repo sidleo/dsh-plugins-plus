@@ -24,8 +24,10 @@ const DEFAULT_USER_DATA_DIR = (() => {
     return join(home, 'Library', 'Application Support', '@deepseek-ai', 'dsh-desktop')
   }
   if (platform() === 'win32') {
+    // Electron's app.getPath('userData') lives under %APPDATA% (Roaming) on
+    // Windows, not %LOCALAPPDATA%.
     return join(
-      process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'),
+      process.env.APPDATA || join(home, 'AppData', 'Roaming'),
       '@deepseek-ai',
       'dsh-desktop',
     )
@@ -40,25 +42,67 @@ export function defaultUserDataDir(): string {
   return DEFAULT_USER_DATA_DIR
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), ms)
-  })
-  return Promise.race([promise, timeout]).finally(() => {
-    if (timer !== undefined) clearTimeout(timer)
+function abortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason
+  const error = new Error(typeof reason === 'string' && reason ? reason : '操作已取消')
+  error.name = 'AbortError'
+  return error
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal))
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const onAbort = (): void => {
+      if (timer !== undefined) clearTimeout(timer)
+      reject(abortError(signal))
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
-async function httpJson(url: string, timeoutMs = 500): Promise<unknown> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  message: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortError(signal))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms)
+  })
+  const raced: Promise<T>[] = [promise, timeout]
+  if (signal) {
+    raced.push(new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(abortError(signal))
+      signal.addEventListener('abort', onAbort, { once: true })
+    }))
+  }
+  return Promise.race(raced).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+  })
+}
+
+async function httpJson(url: string, timeoutMs = 500, signal?: AbortSignal): Promise<unknown> {
+  if (signal?.aborted) throw abortError(signal)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const onAbort = (): void => controller.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     const response = await fetch(url, { signal: controller.signal })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     return await response.json()
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -76,7 +120,7 @@ export async function readActivePort(userDataDir: string): Promise<number | null
 }
 
 /** Scan the known app-data root for `DevToolsActivePort` files. */
-async function scanActivePorts(): Promise<{ port: number; userDataDir: string; source: string }[]> {
+async function scanActivePorts(signal?: AbortSignal): Promise<{ port: number; userDataDir: string; source: string }[]> {
   const roots: string[] = []
   const home = homedir()
   if (platform() === 'darwin') roots.push(join(home, 'Library', 'Application Support'))
@@ -84,7 +128,10 @@ async function scanActivePorts(): Promise<{ port: number; userDataDir: string; s
     roots.push(join(process.env.APPDATA || join(home, 'AppData', 'Roaming')))
   } else roots.push(join(process.env.XDG_CONFIG_HOME || join(home, '.config')))
   const found: { port: number; userDataDir: string; source: string }[] = []
+  const MAX_NESTED_DIRS = 600
+  let nestedProbed = 0
   for (const root of roots) {
+    if (signal?.aborted) break
     let entries: { isDirectory(): boolean; name: string }[] = []
     try {
       entries = await readdir(root, { withFileTypes: true })
@@ -92,12 +139,31 @@ async function scanActivePorts(): Promise<{ port: number; userDataDir: string; s
       continue
     }
     const names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name).slice(0, 400)
-    const probes = names.map(async name => {
-      const dir = join(root, name)
+    const probeDir = async (dir: string): Promise<boolean> => {
       const port = await readActivePort(dir)
-      if (port !== null) found.push({ port, userDataDir: dir, source: 'scan' })
-    })
-    await Promise.all(probes)
+      if (port === null) return false
+      found.push({ port, userDataDir: dir, source: 'scan' })
+      return true
+    }
+    // Electron userData directories may be scoped (`@deepseek-ai/dsh-desktop`),
+    // so probe both direct children and one nested level (bounded).
+    await Promise.all(names.map(async name => {
+      if (signal?.aborted) return
+      const dir = join(root, name)
+      if (await probeDir(dir)) return
+      let children: { isDirectory(): boolean; name: string }[] = []
+      try {
+        children = await readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      const subdirs = children.filter(entry => entry.isDirectory()).map(entry => entry.name).slice(0, 40)
+      await Promise.all(subdirs.map(async sub => {
+        if (signal?.aborted || nestedProbed >= MAX_NESTED_DIRS) return
+        nestedProbed += 1
+        await probeDir(join(dir, sub))
+      }))
+    }))
   }
   return found
 }
@@ -106,14 +172,15 @@ async function scanActivePorts(): Promise<{ port: number; userDataDir: string; s
 async function probePort(
   port: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ browser: string; userAgent: string; targets: any[] } | null> {
   try {
-    const version = (await httpJson(`http://127.0.0.1:${port}/json/version`, timeoutMs)) as Record<string, unknown>
+    const version = (await httpJson(`http://127.0.0.1:${port}/json/version`, timeoutMs, signal)) as Record<string, unknown>
     const browser = String(version && version.Browser ? version.Browser : '')
     const userAgent = String(version && version['User-Agent'] ? version['User-Agent'] : '')
     // Electron's /json/version reports Browser as Chrome/x.y; Electron is in the User-Agent.
     if (!/electron/i.test(`${browser} ${userAgent}`)) return null
-    const targets = await httpJson(`http://127.0.0.1:${port}/json/list`, timeoutMs)
+    const targets = await httpJson(`http://127.0.0.1:${port}/json/list`, timeoutMs, signal)
     if (!Array.isArray(targets)) return null
     return { browser, userAgent, targets }
   } catch {
@@ -157,10 +224,12 @@ export async function discoverBridge(options: {
   port?: number
   userDataDir?: string
   timeoutMs?: number
+  signal?: AbortSignal
 } = {}): Promise<BridgeDiscovery> {
   const explicitPort = Number.isInteger(options.port) && (options.port as number) > 0 ? (options.port as number) : 0
   const explicitDir = typeof options.userDataDir === 'string' ? options.userDataDir.trim() : ''
   const timeoutMs = Number.isFinite(options.timeoutMs) ? Number(options.timeoutMs) : 500
+  const signal = options.signal
   const hint = '内置浏览器 Cookie 注入需要桌面版 DSH 以 --remote-debugging-port 启动；详见本插件设置页「桥接状态」。'
   const candidates: { port: number; source: string; userDataDir: string | null }[] = []
   const seen = new Set<number>()
@@ -174,11 +243,12 @@ export async function discoverBridge(options: {
   if (explicitDir) add(await readActivePort(explicitDir), 'user-data-dir', explicitDir)
   if (!explicitPort && !explicitDir) {
     add(await readActivePort(DEFAULT_USER_DATA_DIR), 'user-data-dir', DEFAULT_USER_DATA_DIR)
-    for (const item of await scanActivePorts()) add(item.port, item.source, item.userDataDir)
+    for (const item of await scanActivePorts(signal)) add(item.port, item.source, item.userDataDir)
   }
 
   for (const candidate of candidates) {
-    const probed = await probePort(candidate.port, timeoutMs)
+    if (signal?.aborted) break
+    const probed = await probePort(candidate.port, timeoutMs, signal)
     if (probed === null) continue
     const hasAppTarget = probed.targets.some(
       target => typeof target?.url === 'string' && target.url.startsWith(APP_TARGET_PREFIX),
@@ -193,7 +263,7 @@ export async function discoverBridge(options: {
       port: candidate.port,
       source: candidate.source,
       version: electron ? `Electron/${electron[1]}` : probed.browser,
-      userDataDir: candidate.userDataDir || (await guessUserDataDir(candidate.port)),
+      userDataDir: candidate.userDataDir || (await guessUserDataDir(candidate.port, signal)),
       targets: probed.targets,
       error: null,
       hint,
@@ -213,8 +283,8 @@ export async function discoverBridge(options: {
   }
 }
 
-async function guessUserDataDir(port: number): Promise<string | null> {
-  const scanned = await scanActivePorts()
+async function guessUserDataDir(port: number, signal?: AbortSignal): Promise<string | null> {
+  const scanned = await scanActivePorts(signal)
   const hit = scanned.find(item => item.port === port)
   return hit ? hit.userDataDir : null
 }
@@ -229,8 +299,8 @@ export interface WebviewTarget {
 }
 
 /** List webview targets (built-in browser tabs) in the CDP endpoint. */
-export async function listWebviews(port: number, timeoutMs = 800): Promise<WebviewTarget[]> {
-  const targets = (await httpJson(`http://127.0.0.1:${port}/json/list`, timeoutMs)) as any[]
+export async function listWebviews(port: number, timeoutMs = 800, signal?: AbortSignal): Promise<WebviewTarget[]> {
+  const targets = (await httpJson(`http://127.0.0.1:${port}/json/list`, timeoutMs, signal)) as any[]
   if (!Array.isArray(targets)) return []
   const out: WebviewTarget[] = []
   for (const target of targets) {
@@ -250,39 +320,58 @@ export async function listWebviews(port: number, timeoutMs = 800): Promise<Webvi
 
 type SendFn = (method: string, params?: Record<string, unknown>, perCallTimeoutMs?: number) => Promise<any>
 
-function openWebSocket(url: string, timeoutMs: number): Promise<WebSocket> {
+function openWebSocket(url: string, timeoutMs: number, signal?: AbortSignal): Promise<WebSocket> {
+  if (signal?.aborted) return Promise.reject(abortError(signal))
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url)
-    const timer = setTimeout(() => {
+    let settled = false
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      socket.removeEventListener('open', onOpen)
+      socket.removeEventListener('error', onError)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const closeQuietly = (): void => {
       try {
         socket.close()
       } catch {
         // Ignore close failures of an unopened socket.
       }
-      reject(new Error('CDP WebSocket 打开超时'))
+    }
+    const finish = (error?: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (error) reject(error)
+      else resolve(socket)
+    }
+    const onOpen = (): void => finish()
+    const onError = (): void => finish(new Error('CDP WebSocket 连接失败'))
+    const onAbort = (): void => {
+      closeQuietly()
+      finish(abortError(signal))
+    }
+    const timer = setTimeout(() => {
+      closeQuietly()
+      finish(new Error('CDP WebSocket 打开超时'))
     }, timeoutMs)
-    socket.addEventListener(
-      'open',
-      () => {
-        clearTimeout(timer)
-        resolve(socket)
-      },
-      { once: true },
-    )
-    socket.addEventListener(
-      'error',
-      () => {
-        clearTimeout(timer)
-        reject(new Error('CDP WebSocket 连接失败'))
-      },
-      { once: true },
-    )
+    socket.addEventListener('open', onOpen, { once: true })
+    socket.addEventListener('error', onError, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
-function makeSender(socket: WebSocket, timeoutMs: number): SendFn {
+function makeSender(socket: WebSocket, timeoutMs: number, signal?: AbortSignal): SendFn {
   let id = 0
-  const pending = new Map<number, (message: any) => void>()
+  const pending = new Map<number, { resolve: (message: any) => void; reject: (error: Error) => void }>()
+  const failPending = (error: Error): void => {
+    for (const [requestId, entry] of pending) {
+      pending.delete(requestId)
+      entry.reject(error)
+    }
+  }
+  socket.addEventListener('close', () => failPending(new Error('CDP WebSocket 已关闭')))
+  socket.addEventListener('error', () => failPending(new Error('CDP WebSocket 连接错误')))
   socket.addEventListener('message', event => {
     let message: any
     try {
@@ -291,20 +380,27 @@ function makeSender(socket: WebSocket, timeoutMs: number): SendFn {
       return
     }
     if (message && typeof message.id === 'number' && pending.has(message.id)) {
-      const settle = pending.get(message.id)
+      const entry = pending.get(message.id)
       pending.delete(message.id)
-      settle?.(message)
+      entry?.resolve(message)
     }
   })
   return function send(method, params = {}, perCallTimeoutMs = timeoutMs) {
+    if (signal?.aborted) return Promise.reject(abortError(signal))
     const requestId = ++id
     return withTimeout(
-      new Promise<any>(resolve => {
-        pending.set(requestId, resolve)
-        socket.send(JSON.stringify({ id: requestId, method, params }))
+      new Promise<any>((resolve, reject) => {
+        pending.set(requestId, { resolve, reject })
+        try {
+          socket.send(JSON.stringify({ id: requestId, method, params }))
+        } catch (error) {
+          pending.delete(requestId)
+          reject(error instanceof Error ? error : new Error(String(error)))
+        }
       }),
       perCallTimeoutMs,
       `${method} 超时`,
+      signal,
     ).finally(() => pending.delete(requestId))
   }
 }
@@ -322,7 +418,7 @@ async function reloadGuest(send: SendFn): Promise<boolean> {
     expression: 'location.reload()',
     awaitPromise: false,
   }).catch(() => null)
-  return Boolean(reloaded && !reloaded.error)
+  return Boolean(reloaded && !reloaded.error && !reloaded.result?.exceptionDetails)
 }
 
 /** Wait at most 15s for the page, polling every 200ms; settle 200ms before reloading. */
@@ -359,17 +455,20 @@ async function reloadWhenSettled(
     timeoutMs = RELOAD_SETTLE_TIMEOUT_MS,
     pollMs = RELOAD_SETTLE_POLL_MS,
     graceMs = RELOAD_SETTLE_GRACE_MS,
-  }: { timeoutMs?: number; pollMs?: number; graceMs?: number } = {},
+    signal,
+  }: { timeoutMs?: number; pollMs?: number; graceMs?: number; signal?: AbortSignal } = {},
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
   for (;;) {
+    if (signal?.aborted) throw abortError(signal)
     const state = await readGuestDocument(send)
     if (state && state.ready === 'complete' && /^https?:\/\//i.test(state.href)) {
-      if (graceMs > 0) await new Promise(resolve => setTimeout(resolve, graceMs))
+      if (graceMs > 0) await abortableDelay(graceMs, signal)
+      if (signal?.aborted) throw abortError(signal)
       return reloadGuest(send)
     }
     if (Date.now() >= deadline) return false
-    await new Promise(resolve => setTimeout(resolve, pollMs))
+    await abortableDelay(pollMs, signal)
   }
 }
 
@@ -394,9 +493,10 @@ export async function injectToTarget(input: {
   cookies: Record<string, unknown>[]
   reload?: boolean
   timeoutMs?: number
-  connect?: (url: string, timeoutMs?: number) => Promise<WebSocket>
+  connect?: (url: string, timeoutMs?: number, signal?: AbortSignal) => Promise<WebSocket>
   reloadTimeoutMs?: number
   reloadPollMs?: number
+  signal?: AbortSignal
 }): Promise<InjectResult> {
   const {
     target,
@@ -406,6 +506,7 @@ export async function injectToTarget(input: {
     connect = openWebSocket,
     reloadTimeoutMs = RELOAD_SETTLE_TIMEOUT_MS,
     reloadPollMs = RELOAD_SETTLE_POLL_MS,
+    signal,
   } = input
   const result: InjectResult = {
     id: target?.id ?? '',
@@ -424,17 +525,23 @@ export async function injectToTarget(input: {
     result.error = '没有可注入的 Cookie'
     return result
   }
+  if (signal?.aborted) {
+    result.error = abortError(signal).message
+    return result
+  }
   let socket: WebSocket | undefined
   try {
-    socket = await withTimeout(connect(target.webSocketDebuggerUrl, 3000), timeoutMs, 'CDP 连接超时')
-    const send = makeSender(socket, 4000)
+    socket = await withTimeout(connect(target.webSocketDebuggerUrl, 3000, signal), timeoutMs, 'CDP 连接超时', signal)
+    const send = makeSender(socket, 4000, signal)
     const enabled = await send('Network.enable', {})
     if (enabled.error) throw new Error(`Network.enable 失败：${enabled.error.message || 'unknown'}`)
+    if (signal?.aborted) throw abortError(signal)
     const batch = await send('Network.setCookies', { cookies }, 15000)
     if (batch.error) {
       // The batch was rejected (usually one malformed cookie field): write each
       // cookie separately and skip failures.
       for (const cookie of cookies) {
+        if (signal?.aborted) throw abortError(signal)
         const one = await send('Network.setCookie', cookie).catch(() => null)
         if (one && one.result && one.result.success) result.count += 1
         else result.failed += 1
@@ -447,6 +554,7 @@ export async function injectToTarget(input: {
       result.reloaded = await reloadWhenSettled(send, {
         timeoutMs: reloadTimeoutMs,
         pollMs: reloadPollMs,
+        signal,
       })
     }
     const partial = result.failed > 0
@@ -476,23 +584,27 @@ export async function deleteCookiesFromTarget(input: {
   target: WebviewTarget
   cookies: readonly CdpCookie[]
   timeoutMs?: number
-  connect?: (url: string, timeoutMs?: number) => Promise<WebSocket>
+  connect?: (url: string, timeoutMs?: number, signal?: AbortSignal) => Promise<WebSocket>
+  signal?: AbortSignal
 }): Promise<{ removed: number; failed: number }> {
-  const { target, cookies, timeoutMs = 6000, connect = openWebSocket } = input
+  const { target, cookies, timeoutMs = 6000, connect = openWebSocket, signal } = input
   if (!target || typeof target.webSocketDebuggerUrl !== 'string' || cookies.length === 0) {
     return { removed: 0, failed: 0 }
   }
   let socket: WebSocket | undefined
   let removed = 0
   let failed = 0
+  let processed = 0
   try {
-    socket = await withTimeout(connect(target.webSocketDebuggerUrl, 3000), timeoutMs, 'CDP 连接超时')
-    const send = makeSender(socket, 4000)
+    socket = await withTimeout(connect(target.webSocketDebuggerUrl, 3000, signal), timeoutMs, 'CDP 连接超时', signal)
+    const send = makeSender(socket, 4000, signal)
     const enabled = await send('Network.enable', {})
     if (enabled.error) throw new Error(`Network.enable 失败：${enabled.error.message || 'unknown'}`)
     for (const cookie of cookies) {
+      if (signal?.aborted) throw abortError(signal)
       if (!cookie.name || (!cookie.url && !cookie.domain)) {
         failed += 1
+        processed += 1
         continue
       }
       const params: Record<string, unknown> = { name: cookie.name }
@@ -503,11 +615,12 @@ export async function deleteCookiesFromTarget(input: {
       }
       if (cookie.partitionKey) params.partitionKey = cookie.partitionKey
       const response = await send('Network.deleteCookies', params).catch(() => null)
+      processed += 1
       if (response && !response.error) removed += 1
       else failed += 1
     }
   } catch {
-    failed += cookies.length
+    failed += cookies.length - processed
   } finally {
     if (socket !== undefined) {
       try {

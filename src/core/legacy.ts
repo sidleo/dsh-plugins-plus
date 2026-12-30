@@ -73,38 +73,77 @@ export interface LegacyConfigFile {
   readonly values: Record<string, unknown>
 }
 
+/** One existing legacy settings file that could not be read or parsed. */
+export interface LegacyConfigError {
+  readonly componentId: string
+  readonly path: string
+  readonly message: string
+}
+
+/** Result of scanning the shared legacy settings files, including failures. */
+export interface LegacyConfigRead {
+  /** Files that parsed (at most one per component, newest name first). */
+  readonly files: LegacyConfigFile[]
+  /** Existing files that could not be read, parsed, or were not objects. */
+  readonly errors: LegacyConfigError[]
+}
+
 /**
- * Read every legacy settings file that still exists.
- * @returns one record per file that parsed, in component order.
+ * Read every legacy settings file that still exists, reporting failures too.
+ * Missing files are skipped silently; an existing file that cannot be read,
+ * parsed, or is not a JSON object is recorded in `errors` so the caller can
+ * defer the one-shot import marker and retry later.
+ * @returns parsed files and read/parse errors, in component order.
  */
-export function readLegacyConfigs(): LegacyConfigFile[] {
-  const out: LegacyConfigFile[] = []
+export function readLegacyConfigsWithErrors(): LegacyConfigRead {
+  const files: LegacyConfigFile[] = []
+  const errors: LegacyConfigError[] = []
   for (const [componentId, names] of Object.entries(LEGACY_CONFIG_FILES)) {
     for (const name of names) {
       const path = join(dshHome(), name)
-      let parsed: unknown
+      let text: string
       try {
-        parsed = JSON.parse(readFileSync(path, 'utf8'))
-      } catch {
+        text = readFileSync(path, 'utf8')
+      } catch (error) {
+        if ((error as { code?: unknown }).code === 'ENOENT') continue
+        errors.push({ componentId, path, message: error instanceof Error ? error.message : String(error) })
         continue
       }
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(text)
+      } catch (error) {
+        errors.push({ componentId, path, message: error instanceof Error ? error.message : String(error) })
+        continue
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        errors.push({ componentId, path, message: 'legacy settings must be a JSON object' })
+        continue
+      }
       const source = parsed as Record<string, unknown>
       const values: Record<string, unknown> = {}
       for (const field of LEGACY_FIELDS) {
         if (field in source) values[field] = source[field]
       }
-      out.push({ componentId, path, values })
+      files.push({ componentId, path, values })
       break
     }
   }
-  return out
+  return { files, errors }
 }
 
-/** Rename a migrated file out of the way so it is imported exactly once. */
+/**
+ * Read every legacy settings file that still exists.
+ * @returns one record per file that parsed, in component order.
+ */
+export function readLegacyConfigs(): LegacyConfigFile[] {
+  return readLegacyConfigsWithErrors().files
+}
+
 /** Legacy settings files that still exist, for a one-line cleanup hint. */
 export function listLegacyFiles(): string[] {
-  return readLegacyConfigs().map(file => file.path)
+  const { files, errors } = readLegacyConfigsWithErrors()
+  return [...new Set([...files.map(file => file.path), ...errors.map(error => error.path)])]
 }
 
 /**
@@ -149,6 +188,8 @@ export interface MigrationSeed {
   readonly adoptedPresets?: Record<string, string[]>
   /** Legacy settings files the import read; the user may delete them by hand. */
   readonly readFiles?: readonly string[]
+  /** Existing legacy files that could not be read or parsed. */
+  readonly errors?: readonly LegacyConfigError[]
   /** Human-readable summary lines for the log. */
   readonly notes: readonly string[]
 }
@@ -209,8 +250,14 @@ export function buildMigrationSeed(options: {
   }
   const currentComponents = (options.currentOverride.components ?? {}) as Record<string, Record<string, unknown>>
   const only = options.onlyComponentIds
-  const files = readLegacyConfigs().filter(file => only === undefined || only.includes(file.componentId))
+  const read = readLegacyConfigsWithErrors()
+  const files = read.files.filter(file => only === undefined || only.includes(file.componentId))
+  const readErrors = read.errors.filter(error => only === undefined || only.includes(error.componentId))
   const components: Record<string, Record<string, unknown>> = {}
+
+  for (const error of readErrors) {
+    notes.push(`${error.componentId}: 旧配置 ${error.path} 无法读取（${error.message}）`)
+  }
 
   for (const file of files) {
     const existing = currentComponents[file.componentId] ?? {}
@@ -251,6 +298,7 @@ export function buildMigrationSeed(options: {
     components: Object.keys(components).length > 0 ? components : undefined,
     adoptedPresets: Object.keys(adoptedPresets).length > 0 ? adoptedPresets : undefined,
     readFiles: files.map(file => file.path),
+    errors: readErrors.length > 0 ? readErrors : undefined,
     notes,
   }
 }

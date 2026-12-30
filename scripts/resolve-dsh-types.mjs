@@ -7,12 +7,24 @@
  * (the registry carries stale `rc`/`alpha` builds that may drift from the
  * installed runtime). Resolving from the RUNNING installation keeps the type
  * check honest — without it `tsc` reports "Cannot find module" noise that
- * masks real errors (see AGENTS.md pitfall 9 in agent-instructions-plus).
+ * masks real errors.
  *
- * Resolution order: the active profile (DSH sets `DSH_PROFILE_DIR`), the
- * running `dsh` installation, and only then this package as a fallback —
- * see {@link bases} for why the installation must beat the local
- * `node_modules`.
+ * Resolution is explicit-target first. A candidate must contain a complete,
+ * self-contained set of type packages under its own `node_modules`; ancestor
+ * lookups (which silently walked from the desktop profile into `~/node_modules`
+ * and the stale `~/.local` install) are deliberately not used. Candidates, in
+ * order:
+ *
+ *   1. `DSH_PROFILE_DIR` when it is a complete type environment (this is how
+ *      the temporary `/tmp/typeenv` override works);
+ *   2. `DSH_INSTALL_DIR` (the running CLI/Desktop installation anchor);
+ *   3. the `@deepseek-ai/dsh` package behind `dsh` on `PATH` (resolved through
+ *      symlinks);
+ *   4. well-known global install roots, then this package's devDependencies.
+ *
+ * Missing packages, mixed roots, or `@deepseek-ai/dsh-*` versions that do not
+ * match the selected installation make the script exit non-zero after writing
+ * the paths, so `pnpm typecheck` cannot pass green against stale types.
  *
  * Run it before `tsc` (and after switching DSH installs):
  *   node scripts/resolve-dsh-types.mjs
@@ -20,10 +32,9 @@
  * @module scripts/resolve-dsh-types
  */
 
-import { createRequire } from 'node:module'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /**
@@ -56,42 +67,7 @@ const PACKAGES = [
 ]
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)))
-
-/** Installed `dsh` package directories, most specific first. */
-function dshInstallRoots() {
-  const roots = []
-  const localBin = join(homedir(), '.local', 'lib', 'node_modules')
-  roots.push(join(localBin, '@deepseek-ai', 'dsh'))
-  roots.push(join('/usr', 'local', 'lib', 'node_modules', '@deepseek-ai', 'dsh'))
-  for (const globalRoot of [join(homedir(), '.npm-global', 'lib', 'node_modules'), '/opt/homebrew/lib/node_modules']) {
-    roots.push(join(globalRoot, '@deepseek-ai', 'dsh'))
-  }
-  return roots.filter(root => existsSync(join(root, 'package.json')))
-}
-
-/**
- * Resolution bases, most specific first.
- *
- * The installation that RUNS comes before this package's own `node_modules`.
- * Ordering the other way around silently checks the source against whatever
- * devDependency happens to be installed — a `^0.1.7` pin then reports the
- * 0.1.7 API as green while the runtime serves 0.2.0, which is exactly how a
- * version bump escapes a type check. The active profile stays first because
- * `dsh` sets it and a profile may legitimately pin its own copy.
- */
-function bases() {
-  const list = []
-  // The active profile is the real runtime environment: `dsh` sets this.
-  if (process.env.DSH_PROFILE_DIR) {
-    list.push(join(process.env.DSH_PROFILE_DIR, 'package.json'))
-  }
-  // The `dsh` installation that actually executes the plugin.
-  for (const root of dshInstallRoots()) list.push(join(root, 'package.json'))
-  // Last resort: a hoisted install inside this package. The `skew` check below
-  // warns when this fallback resolves a package the installation also carries.
-  list.push(join(packageRoot, 'package.json'))
-  return list
-}
+const DSH_PACKAGE = '@deepseek-ai/dsh'
 
 /** Candidate type entry points inside one resolved package directory. */
 function typeEntries(dir) {
@@ -103,59 +79,176 @@ function typeEntries(dir) {
   ]
 }
 
-const paths = {}
-const missing = []
-const resolvedFrom = {}
-const versions = {}
-for (const pkg of PACKAGES) {
-  let resolved = false
-  for (const base of bases()) {
-    let manifest
-    try {
-      manifest = createRequire(base).resolve(`${pkg}/package.json`)
-    } catch {
-      continue
-    }
-    const dir = dirname(manifest)
-    const entry = typeEntries(dir).find(candidate => existsSync(candidate))
-    if (entry === undefined) continue
-    paths[pkg] = [entry]
-    resolvedFrom[pkg] = dir
-    versions[pkg] = { version: JSON.parse(readFileSync(manifest, 'utf8')).version, dir }
-    resolved = true
-    break
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    return undefined
   }
-  if (!resolved) missing.push(pkg)
 }
 
-/** The version of the `dsh` installation that runs the plugin, or undefined. */
-const runtimeVersion = (() => {
-  for (const root of dshInstallRoots()) {
-    try {
-      return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
-    } catch {
-      continue
+/** Locate `dsh` on PATH and resolve its symlinks. */
+function findOnPath(command) {
+  const pathValue = process.env.PATH ?? process.env.Path ?? ''
+  const names = process.platform === 'win32' ? [`${command}.cmd`, `${command}.exe`, command] : [command]
+  for (const dir of pathValue.split(delimiter)) {
+    if (dir.length === 0) continue
+    for (const name of names) {
+      const candidate = join(dir, name)
+      if (existsSync(candidate)) return candidate
     }
   }
   return undefined
-})()
+}
+
+/** Walk from a resolved executable up to the `@deepseek-ai/dsh` package root. */
+function dshPackageRootFromExecutable(executable) {
+  let real
+  try {
+    real = realpathSync(executable)
+  } catch {
+    return undefined
+  }
+  let dir = dirname(real)
+  for (let depth = 0; depth < 8; depth += 1) {
+    const manifest = readJson(join(dir, 'package.json'))
+    if (manifest?.name === DSH_PACKAGE) return dir
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return undefined
+}
+
+/** Well-known global `@deepseek-ai/dsh` roots, newest install locations first. */
+function fallbackInstallRoots() {
+  const roots = [
+    join('/usr', 'local', 'lib', 'node_modules', '@deepseek-ai', 'dsh'),
+    join(homedir(), '.local', 'lib', 'node_modules', '@deepseek-ai', 'dsh'),
+    join(homedir(), '.npm-global', 'lib', 'node_modules', '@deepseek-ai', 'dsh'),
+    join('/opt/homebrew', 'lib', 'node_modules', '@deepseek-ai', 'dsh'),
+  ]
+  return roots.filter(root => readJson(join(root, 'package.json'))?.name === DSH_PACKAGE)
+}
+
+/**
+ * Build the ordered candidate list. Each candidate owns a `packagesDir`
+ * (`<root>/node_modules`) so package lookup stays inside that root.
+ */
+function candidates() {
+  const list = []
+  const seen = new Set()
+  const add = candidate => {
+    if (candidate === undefined) return
+    const key = resolve(candidate.packagesDir)
+    if (seen.has(key)) return
+    seen.add(key)
+    list.push(candidate)
+  }
+  const profileDir = process.env.DSH_PROFILE_DIR?.trim()
+  if (profileDir !== undefined && profileDir.length > 0) {
+    const root = resolve(profileDir)
+    add({ kind: 'profile', label: 'DSH_PROFILE_DIR', root, packagesDir: join(root, 'node_modules') })
+  }
+  const installDir = process.env.DSH_INSTALL_DIR?.trim()
+  if (installDir !== undefined && installDir.length > 0) {
+    const root = resolve(installDir)
+    add({ kind: 'install', label: 'DSH_INSTALL_DIR', root, packagesDir: join(root, 'node_modules') })
+  }
+  const pathDsh = findOnPath('dsh')
+  const pathRoot = pathDsh === undefined ? undefined : dshPackageRootFromExecutable(pathDsh)
+  if (pathRoot !== undefined) {
+    add({ kind: 'install', label: 'PATH dsh', root: pathRoot, packagesDir: join(pathRoot, 'node_modules') })
+  }
+  for (const root of fallbackInstallRoots()) {
+    add({ kind: 'install', label: 'fallback install', root, packagesDir: join(root, 'node_modules') })
+  }
+  add({ kind: 'local', label: 'local package', root: packageRoot, packagesDir: join(packageRoot, 'node_modules') })
+  return list
+}
+
+/** Resolve one package inside one candidate root; never walks its ancestors. */
+function resolvePackage(candidate, pkg) {
+  const dir = join(candidate.packagesDir, pkg)
+  const manifest = readJson(join(dir, 'package.json'))
+  if (manifest === undefined) return undefined
+  const entry = typeEntries(dir).find(candidate => existsSync(candidate))
+  if (entry === undefined) return undefined
+  return { entry, dir, version: manifest.version, root: candidate.root, label: candidate.label }
+}
+
+function resolveAll(candidate) {
+  const resolved = {}
+  for (const pkg of PACKAGES) {
+    const hit = resolvePackage(candidate, pkg)
+    if (hit === undefined) return undefined
+    resolved[pkg] = hit
+  }
+  return resolved
+}
+
+const candidateList = candidates()
+const counts = new Map(
+  candidateList.map(candidate => [
+    candidate,
+    PACKAGES.filter(pkg => resolvePackage(candidate, pkg) !== undefined).length,
+  ]),
+)
+
+/** Prefer the first complete root; only fall back to a mixed per-package view. */
+let selected
+let resolved = {}
+for (const candidate of candidateList) {
+  if (counts.get(candidate) !== PACKAGES.length) continue
+  selected = candidate
+  resolved = resolveAll(candidate) ?? {}
+  break
+}
+if (selected === undefined) {
+  for (const pkg of PACKAGES) {
+    for (const candidate of candidateList) {
+      const hit = resolvePackage(candidate, pkg)
+      if (hit !== undefined) {
+        resolved[pkg] = hit
+        break
+      }
+    }
+  }
+}
+
+const paths = {}
+const versions = {}
+for (const pkg of PACKAGES) {
+  const hit = resolved[pkg]
+  if (hit === undefined) continue
+  paths[pkg] = [hit.entry]
+  versions[pkg] = hit
+}
+
+/** The dsh package version of the selected install, when it is a DSH install. */
+const runtimeVersion = selected?.kind === 'install'
+  ? readJson(join(selected.root, 'package.json'))?.version
+  : undefined
+
+const dshPackages = PACKAGES.filter(pkg => pkg.startsWith('@deepseek-ai/dsh-'))
+const dshVersions = new Set(dshPackages.map(pkg => versions[pkg]?.version).filter(version => version !== undefined))
+const expectedTypesVersion = runtimeVersion ?? (dshVersions.size === 1 ? [...dshVersions][0] : undefined)
 
 /**
  * `@deepseek-ai/dsh-*` releases move in lockstep with the runtime, so a
  * resolved type package at another version means the check is reading an API
  * the running installation does not serve. Report it instead of passing green.
  */
-const skew = runtimeVersion === undefined
-  ? []
-  : Object.entries(versions).filter(([pkg, info]) =>
-      pkg.startsWith('@deepseek-ai/dsh-') && pkg !== '@deepseek-ai/dsh-home-paths' && info.version !== runtimeVersion,
-    )
+const skew = []
+for (const pkg of dshPackages) {
+  const info = versions[pkg]
+  if (info === undefined) continue
+  if (expectedTypesVersion === undefined || info.version !== expectedTypesVersion) {
+    skew.push({ pkg, info })
+  }
+}
+const mixedVersions = dshVersions.size > 1
 
-/**
- * `@deepseek-ai/dsh-plugin-manager` and friends are reached through Loader
- * rows only; nothing in `src/` imports them at type level. The list above is
- * deliberately limited to what the source actually names.
- */
 const outDir = join(packageRoot, '.dsh-types')
 mkdirSync(outDir, { recursive: true })
 writeFileSync(
@@ -163,18 +256,40 @@ writeFileSync(
   JSON.stringify({ compilerOptions: { paths } }, null, 2) + '\n',
 )
 
-console.log(`resolve-dsh-types: ${Object.keys(paths).length}/${PACKAGES.length} resolved`)
-if (runtimeVersion !== undefined) console.log(`  dsh runtime: ${runtimeVersion}`)
-const distinctRoots = [...new Set(Object.values(resolvedFrom).map(dir => dir.replace(/\/node_modules\/.*$/, '')))]
-for (const root of distinctRoots) console.log(`  from ${root}`)
-for (const [pkg, info] of skew) {
-  console.warn(`  version skew: ${pkg}@${info.version} (runtime is ${runtimeVersion}) — types no longer match the running DSH`)
-  console.warn(`    resolved from ${info.dir}`)
+const missing = PACKAGES.filter(pkg => versions[pkg] === undefined)
+const distinctRoots = [...new Set(Object.values(versions).map(info => info.root))]
+const errors = []
+
+console.log(`resolve-dsh-types: ${Object.keys(versions).length}/${PACKAGES.length} resolved`)
+for (const candidate of candidateList) {
+  const mark = selected === candidate ? 'target' : 'skip  '
+  const count = counts.get(candidate)
+  console.log(`  ${mark} ${candidate.label}: ${count}/${PACKAGES.length} ${candidate.root}`)
 }
+if (runtimeVersion !== undefined) {
+  console.log(`  dsh runtime: ${runtimeVersion}`)
+} else if (expectedTypesVersion !== undefined) {
+  console.log(`  types runtime: ${expectedTypesVersion} (from type packages; no DSH install selected)`)
+}
+for (const root of distinctRoots) console.log(`  from ${root}`)
+
 if (missing.length > 0) {
-  // Not fatal: a missing package only means the error for it stays a
-  // "Cannot find module" instead of a real diagnostic.
-  console.warn(`  unresolved (types unavailable): ${missing.join(', ')}`)
+  errors.push(`unresolved (types unavailable): ${missing.join(', ')}`)
+}
+if (selected === undefined && distinctRoots.length > 1) {
+  errors.push(`mixed roots (no complete candidate): ${distinctRoots.join(', ')}`)
+}
+if (skew.length > 0) {
+  errors.push(
+    `version skew: ${skew
+      .map(({ pkg, info }) => `${pkg}@${info.version} (${info.label} ${info.root})`)
+      .join(', ')}${runtimeVersion !== undefined ? `; expected dsh ${runtimeVersion}` : '; dsh-* packages disagree with each other'}`,
+  )
+}
+if (errors.length > 0) {
+  for (const error of errors) console.error(`  ERROR ${error}`)
+  console.error('  resolve-dsh-types: FAILED — fix the target root/install before running tsc')
+  process.exitCode = 1
 }
 
 /** Report a stale install early instead of letting tsc surface a wall of noise. */

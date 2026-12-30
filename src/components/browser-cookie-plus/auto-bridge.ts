@@ -11,10 +11,12 @@
  *
  * Anti-loop state lives in `$DSH_HOME/browser-plus/auto-bridge.json`: within a
  * guard window an attempted restart is not repeated; a confirmed failure may
- * retry after a minute, and after three failures enters a long cooldown.
+ * retry after a minute, and once the attempt budget is spent the planner enters
+ * a long cooldown regardless of whether the result file was written (missing or
+ * non-failed outcomes must not reset the budget).
  */
 
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 /** No repeated automatic relaunch inside this window (ms). */
@@ -108,15 +110,15 @@ export function planAutoBridge(input: {
     return { action: 'skip', reason: 'recent-attempt', attempts, lastAt }
   }
   if (
-    outcome === 'failed' &&
     attempts >= AUTO_BRIDGE_MAX_ATTEMPTS &&
     lastAt !== null &&
     input.now - lastAt < AUTO_BRIDGE_LONG_COOLDOWN_MS
   ) {
     return { action: 'skip', reason: 'max-attempts', attempts, lastAt }
   }
-  if (outcome === 'failed' && attempts >= AUTO_BRIDGE_MAX_ATTEMPTS) {
-    // Long cooldown expired: give it one fresh chance (reset the failure count).
+  if (attempts >= AUTO_BRIDGE_MAX_ATTEMPTS) {
+    // Long cooldown expired (including missing/unknown outcomes): give one
+    // fresh chance and reset the attempt count.
     return { action: 'relaunch', reason: 'cooldown-expired', attempts: 1, lastAt: input.now }
   }
   return { action: 'relaunch', reason: 'missing-debug-port', attempts: attempts + 1, lastAt: input.now }
@@ -153,8 +155,10 @@ export async function writeAutoBridgeMarker(
 ): Promise<boolean> {
   try {
     await mkdir(dir, { recursive: true })
+    const target = join(dir, AUTO_BRIDGE_MARKER_FILE)
+    const temp = `${target}.tmp-${process.pid}-${Date.now()}`
     await writeFile(
-      join(dir, AUTO_BRIDGE_MARKER_FILE),
+      temp,
       `${JSON.stringify(
         {
           attempts: marker.attempts,
@@ -168,6 +172,12 @@ export async function writeAutoBridgeMarker(
       )}\n`,
       'utf8',
     )
+    try {
+      await rename(temp, target)
+    } catch (error) {
+      await unlink(temp).catch(() => {})
+      throw error
+    }
     return true
   } catch {
     return false
@@ -225,6 +235,34 @@ export async function readRelaunchResult(dir: string): Promise<RelaunchResult | 
     }
   } catch {
     return null
+  }
+}
+
+/** Write a relaunch result atomically (used when the spawn itself fails). */
+export async function writeRelaunchResult(dir: string, result: RelaunchResult): Promise<boolean> {
+  try {
+    await mkdir(dir, { recursive: true })
+    const target = join(dir, RELAUNCH_RESULT_FILE)
+    const temp = `${target}.tmp-${process.pid}-${Date.now()}`
+    await writeFile(
+      temp,
+      `${JSON.stringify({
+        outcome: result.outcome,
+        at: result.at,
+        port: result.port,
+        detail: result.detail,
+      })}\n`,
+      'utf8',
+    )
+    try {
+      await rename(temp, target)
+    } catch (error) {
+      await unlink(temp).catch(() => {})
+      throw error
+    }
+    return true
+  } catch {
+    return false
   }
 }
 

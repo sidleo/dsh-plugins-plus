@@ -13,7 +13,7 @@
 #   dsh-plugins-plus        core:   Config schema (global preset list + per-component
 #                                  sections), takeover engine, read-only status RPC
 #   agent-instructions-plus component: replaces the built-in `agent-instructions` per preset
-#   skill-filesystem-plus   component: replaces the built-in `skill-filesystem` per preset
+#   skill-filesystem-plus   component: global-layer skill roots for every preset (no preset row)
 #   notify-plus             component: system notifications on turn end / questions / approvals
 #   browser-cookie-plus     component: mirrors Chrome/Edge cookies into the built-in browser
 #   session-file-copy-plus  component: copies a session file itself to the desktop clipboard

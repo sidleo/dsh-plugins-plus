@@ -10,11 +10,13 @@
  *    skill registry.
  *
  * Because the provider lives in the global layer, every preset and every
- * session sees it without a per-preset row. Same-name collisions stay with the
- * built-in `skill-filesystem` provider: it registers inside each preset, and
- * the registry lets a nearer layer replace a farther one, so the built-in wins.
- * That is the augmenting contract: the built-in keeps its own roots, this
- * bundle adds the roots it does not scan.
+ * session sees it without a per-preset row. In shipped presets the built-in
+ * `skill-filesystem` provider registers a nearer layer, and the registry lets
+ * a nearer layer replace a farther one, so the built-in wins same-name
+ * collisions. This bundle still scans the standard roots as a fallback: if a
+ * preset omits the built-in row (or its default roots), project/user skills
+ * remain available. Equal ranks within the global layer keep parentDirs order
+ * through the registry's local order.
  *
  * It holds no configuration of its own: every setting lives in the core row's
  * schema (Settings → DSH Plus), so the component can be configured before it is
@@ -27,7 +29,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill'
 import { pluginsPlusService } from '../../core/registry.ts'
 import { DEFAULT_SCAN_CONFIG, type SkillScanConfig } from './config.ts'
-import { makeSkillProvider, resolveUserHome, type ProviderFs } from './provider.ts'
+import {
+  makeSkillProvider,
+  resolveAgentsHome,
+  resolveDshHome,
+  resolveUserHome,
+  type ProviderFs,
+} from './provider.ts'
 import { SkillWatcher } from './watcher.ts'
 
 /** Component id, as the bundle patch and the configuration schema name it. */
@@ -92,9 +100,11 @@ export function apply(ctx: Context): void {
       return ctx.get('fs') as ProviderFs | undefined
     },
     home: () => resolveUserHome(ctx as unknown as { get(name: string): unknown }),
-    onRoots: roots => {
-      void watcher.observeRoots(roots.map(root => root.root))
-    },
+    dshHome: () => resolveDshHome(ctx as unknown as { get(name: string): unknown }),
+    agentsHome: () => resolveAgentsHome(ctx as unknown as { get(name: string): unknown }),
+    // The owner is the workspace cwd: an observation for another workspace
+    // keeps this workspace's roots watched instead of tearing them down.
+    onRoots: (roots, owner) => watcher.observeRoots(roots.map(root => root.root), owner ?? 'shared'),
   })
 
   skills.registerProvider(control_ => {
@@ -113,15 +123,23 @@ export function apply(ctx: Context): void {
         ? ((actor as { name?: unknown }).name as string | undefined)
         : undefined
     if (actorName !== 'write' && actorName !== 'edit') return
+    // A write/edit bound to a non-local execution host changed that host's
+    // files, not the local roots this provider watches.
+    if (actor && typeof actor === 'object' && 'host' in actor && (actor as { host?: unknown }).host !== undefined) return
+    const targetPath =
+      _target && typeof _target === 'object' && 'displayPath' in _target && typeof (_target as { displayPath?: unknown }).displayPath === 'string'
+        ? (_target as { displayPath: string }).displayPath
+        : undefined
+    if (targetPath === undefined || !watcher.isSkillPath(targetPath)) return
     control?.invalidate()
   })
 
   // Cordis effect disposal: release every watcher handle on unload, or a
   // reload would leak handles across lifetimes.
-  const effect = (ctx as unknown as { effect?: (fn: () => () => void) => unknown }).effect
+  const effect = (ctx as unknown as { effect?: (fn: () => () => void | Promise<void>) => unknown }).effect
   if (typeof effect === 'function') {
-    effect.call(ctx, () => () => {
-      void watcher.dispose()
-    })
+    // Return the promise so Cordis awaits every watcher handle/opening before
+    // this row's disposal completes.
+    effect.call(ctx, () => () => watcher.dispose())
   }
 }

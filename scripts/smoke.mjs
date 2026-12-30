@@ -368,13 +368,22 @@ check('a shipped `disabled` gate is restored, not dropped', () => {
       row.id === 'agent-instructions' ? { ...row, disabled: { __jsExpr: 'false' } } : row,
     ),
   }
+  // The gate is ours only while our own pipeline row is present.
+  const ownRow = { id: 'dsh-plugins-plus-agent-instructions', name: '@sidleo3/dsh-plugins-plus/agent-instructions/preset' }
   const restored = plan({
-    base: { ...inherited, plugins: inherited.plugins.map(row => (row.id === 'agent-instructions' ? { ...row, disabled: true } : row)) },
+    base: {
+      ...inherited,
+      plugins: [
+        ...inherited.plugins.map(row => (row.id === 'agent-instructions' ? { ...row, disabled: true } : row)),
+        ownRow,
+      ],
+    },
     inherited,
     overridden: true,
     intents: [intent(instructions, false), intent(skills, false)],
   })
   assert.deepEqual(restored.next.plugins.find(row => row.id === 'agent-instructions').disabled, { __jsExpr: 'false' })
+  assert.equal(restored.next.plugins.some(row => row.id === ownRow.id), false)
 })
 
 check('both components share one composition', () => {
@@ -1170,8 +1179,10 @@ await checkAsync('client features mount and unmount with their component rows', 
     }
   }
   const docListeners = new Map()
+  let pageHasFocus = false
+  let mainSessionId = 'session-42'
   globalThis.document = {
-    hasFocus: () => false,
+    hasFocus: () => pageHasFocus,
     baseURI: 'http://127.0.0.1/',
     head: { appendChild() {} },
     querySelector: () => null,
@@ -1252,6 +1263,15 @@ await checkAsync('client features mount and unmount with their component rows', 
         }
       }
       if (name === 'uiWorkspace') return { openSession: id => openedSessions.push(id) }
+      if (name === 'sessions') {
+        return {
+          list: {
+            getSnapshot: () => ({
+              byId: { [mainSessionId]: { retainedBy: { mainView: 1 } } },
+            }),
+          },
+        }
+      }
       if (name === 'contextMenus') {
         return {
           register(definition) {
@@ -1299,12 +1319,38 @@ await checkAsync('client features mount and unmount with their component rows', 
     notifications[0].onclick()
     assert.deepEqual(openedSessions, ['session-42'])
 
+    // Focused on another session: a completion in a different session must
+    // still notify; silencing it here would lose the alert because the Host
+    // skips mobile push while the desktop page is available.
+    pageHasFocus = true
+    mainSessionId = 'session-other'
+    socket.emit('message', {
+      data: JSON.stringify({ title: '会话完成', subtitle: '项目', body: '别的会话结束', sessionId: 'session-42' }),
+    })
+    assert.equal(notifications.length, 2, 'focus on another session must not silence this session')
+
+    // Focused on the very session the notification belongs to: stay quiet.
+    mainSessionId = 'session-42'
+    socket.emit('message', {
+      data: JSON.stringify({ title: '会话完成', subtitle: '项目', body: '当前会话结束', sessionId: 'session-42' }),
+    })
+    assert.equal(notifications.length, 2, 'the session already in front must stay quiet')
+
+    // Not focused: the same session notifies again as before.
+    pageHasFocus = false
+    socket.emit('message', {
+      data: JSON.stringify({ title: '会话完成', subtitle: '项目', body: '后台会话结束', sessionId: 'session-42' }),
+    })
+    assert.equal(notifications.length, 3, 'an unfocused page must still notify')
+
     const fileMenu = menus.find(menu => menu.id === 'session-file-copy.file')
     assert.ok(fileMenu, 'the file context menu was not registered')
     assert.equal(fileMenu.target, 'file')
     const items = fileMenu.resolve({ sessionId: 's', path: '/tmp/a.txt' }, { aborted: false })
     assert.equal(items.length, 1)
     assert.equal(items[0].label, 'menu.copy')
+    assert.equal(fileMenu.resolve({ sessionId: 's', path: '/tmp/a.txt', hostId: 'remote-1' }, { aborted: false }).length, 0,
+      'a file on a remote execution host cannot be copied to the Host clipboard')
     assert.ok(slotRegisters.includes('deliverables.file.actions:session-file-copy'))
 
     statusComponents = [
@@ -1449,7 +1495,7 @@ await checkAsync('global homes honor the configurable candidate list', async () 
   assert.ok(loaded.rendered.text.includes(`${dshHome}/CLAUDE.md`), 'a global candidate keeps its own display name')
 })
 
-await checkAsync('skill roots stay below built-in precedence and skip its standard roots', async () => {
+await checkAsync('skill roots follow the layered rank contract and include the built-in roots as a fallback', async () => {
   const fs = {
     async resolve(path) { return path },
     async stat(path) { return path === '/tmp/dsh-plugins-plus-smoke-proj/.git' ? {} : undefined },
@@ -1465,13 +1511,20 @@ await checkAsync('skill roots stay below built-in precedence and skip its standa
   assert.deepEqual(defaults.map(root => root.root), [
     '/tmp/dsh-plugins-plus-smoke-proj/sub/.dsh/skills',
     '/tmp/dsh-plugins-plus-smoke-proj/sub/.agents/skills',
+    '/tmp/dsh-plugins-plus-smoke-proj/.dsh/skills',
+    '/tmp/dsh-plugins-plus-smoke-proj/.agents/skills',
+    '/tmp/dsh-plugins-plus-smoke-home/.dsh/skills',
+    '/tmp/dsh-plugins-plus-smoke-home/.agents/skills',
   ])
-  assert.ok(defaults.every(root => root.rank > 600), 'incremental roots must rank below every built-in rank')
+  assert.ok(defaults.filter(root => root.source === 'cwd' || root.source === 'project').every(root => root.rank < 250),
+    'project and cwd roots must stay below RUNTIME_RANK 250')
+  assert.ok(defaults.filter(root => root.source === 'global').every(root => root.rank >= 400 && root.rank < 600),
+    'user-global roots must rank between the runtime and bundled ranks')
   const extra = await compute([{ name: '.dsh' }, { name: '.agents' }, { name: '.pi' }])
   const extraRoots = extra.map(root => root.root)
   assert.ok(extraRoots.includes('/tmp/dsh-plugins-plus-smoke-proj/.pi/skills'), 'a non-standard parent adds the project root')
   assert.ok(extraRoots.includes('/tmp/dsh-plugins-plus-smoke-home/.pi/skills'), 'a non-standard parent adds the home root')
-  assert.ok(!extraRoots.includes('/tmp/dsh-plugins-plus-smoke-home/.dsh/skills'), 'the built-in home root is not scanned twice')
+  assert.ok(extraRoots.includes('/tmp/dsh-plugins-plus-smoke-home/.dsh/skills'), 'the standard home root is still scanned as a fallback')
   const parents = await skillPreset.computeRoots(
     { scanCwd: false, scanProject: false, scanParents: true, scanGlobal: false, parentDirs: [{ name: '.agents' }] },
     '/tmp/dsh-plugins-plus-smoke-proj/sub',
@@ -1544,7 +1597,7 @@ await checkAsync('skill component invalidates the catalog and resolves fs lazily
   const control = { signal: new AbortController().signal, invalidate() { invalidated += 1 } }
   const provider = providerFactory(control)
   const before = await provider.list({ cwd: work })
-  assert.deepEqual(before, [], 'no filesystem service yet, no candidates')
+  assert.deepEqual(before, { candidates: [], complete: false }, 'no filesystem service yet: incomplete observation, not a complete empty catalog')
   fsAvailable = true
   const after = await provider.list({ cwd: work })
   assert.deepEqual(after.map(candidate => candidate.name), ['demo'], 'fs is resolved per read, so parent skills appear once it mounts')
@@ -1705,7 +1758,7 @@ check('notify host registers the merged paths, prepends the waterfalls and pushe
     destroy() {},
   }
   channel.handler(
-    { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', upgrade: 'WebSocket' } },
+    { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13', upgrade: 'WebSocket' } },
     socket,
   )
   assert.match(socketWrites[0], /^HTTP\/1\.1 101 Switching Protocols\r\n/)
@@ -2056,7 +2109,7 @@ await checkAsync('notify host serves the service worker and Web Push subscriptio
       destroy() {},
     }
     upgrades.get('/api/dsh-plugins-plus/notify/socket').handler(
-      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', upgrade: 'WebSocket' } },
+      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13', upgrade: 'WebSocket' } },
       socket,
     )
     socketWrites.length = 0
@@ -2205,7 +2258,7 @@ await checkAsync('an unlocked host skips the phone push when a desktop page can 
       setNoDelay() {},
     }
     upgrades.get('/api/dsh-plugins-plus/notify/socket').handler(
-      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', upgrade: 'WebSocket' } },
+      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13', upgrade: 'WebSocket' } },
       socket,
     )
     // Legacy desktop hello: not a mobile page, not focus-ready, can show page notifications.
@@ -2338,7 +2391,7 @@ await checkAsync('notify phone foreground suppresses only the focused session pu
       setNoDelay() {},
     }
     upgrades.get('/api/dsh-plugins-plus/notify/socket').handler(
-      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', upgrade: 'WebSocket' } },
+      { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13', upgrade: 'WebSocket' } },
       socket,
     )
     written.length = 0
@@ -2696,6 +2749,62 @@ check('session file copy host registers the merged authenticated copy route', ()
   assert.equal(fileCopyBundle.isPresentedData({ files: 'nope' }), false)
   assert.equal(fileCopyBundle.isPresentedFile({ path: '  ' }), false)
   assert.equal(fileCopyBundle.isPresentedFile({ path: 'report.xlsx' }), true)
+})
+
+await checkAsync('session file copy locates files with the DSH 0.4 WorkspaceLocation shape', async () => {
+  const routes = []
+  const statCalls = []
+  const service = { registerComponent: () => () => {} }
+  const ctx = {
+    inject(names, callback) {
+      callback({
+        get: name => (name === 'dshPluginsPlus' ? service : undefined),
+        effect(run) {
+          return run()
+        },
+      })
+      return () => {}
+    },
+    connection: {
+      fetch: {
+        register(route) {
+          routes.push(route)
+          return () => {}
+        },
+      },
+    },
+    effect(run) {
+      return run()
+    },
+    logger: { info() {}, warn() {} },
+    desktopFiles: { hostDesktop: () => ({ available: true }) },
+    workspaceFiles: {
+      scopeOf: async () => ({ sessionId: 'session-1', roots: [] }),
+      async stat(scope, location, signal) {
+        statCalls.push({ scope, location, signal })
+        // Stop before the platform clipboard command; this check only covers resolution.
+        throw Object.assign(new Error('stop before clipboard'), { code: 'workspace-file/not-found' })
+      },
+    },
+    sessionQuery: {
+      readEvent: async () => ({
+        target: {
+          type: 'deliverables/presented',
+          data: { turn: 1, callId: 'call-1', files: [{ path: '/tmp/delivered.txt' }] },
+        },
+      }),
+    },
+  }
+  fileCopyBundle.apply(ctx)
+  const post = body => routes[0].fetch(new Request('http://localhost/api/dsh-plugins-plus/session-file-copy/copy', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }))
+  assert.equal((await post({ sessionId: 'session-1', path: '/tmp/linked.txt' })).status, 404)
+  assert.deepEqual(statCalls[0].location, { path: '/tmp/linked.txt' })
+  assert.equal((await post({ sessionId: 'session-1', seq: 12, index: 0 })).status, 404)
+  assert.deepEqual(statCalls[1].location, { path: '/tmp/delivered.txt' })
 })
 
 // ── Report ───────────────────────────────────────────────────────────

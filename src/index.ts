@@ -23,7 +23,11 @@ import type { ConfigEditorLike, PresetComposition } from './core/composition.ts'
 import { readCompositions } from './core/composition.ts'
 import { Config, readSnapshot, type PluginsPlusConfig } from './core/config.ts'
 import { outsideHmrTransaction } from './core/hmr.ts'
-import { buildMigrationSeed, mergeMigrationComponents } from './core/legacy.ts'
+import {
+  buildMigrationSeed,
+  mergeMigrationComponents,
+  type MigrationSeed,
+} from './core/legacy.ts'
 import { PluginsPlusService } from './core/registry.ts'
 import { registerRoutes } from './core/rpc.ts'
 import { reconcile, type EngineDeps, type ReconcileReport } from './core/takeover.ts'
@@ -44,8 +48,23 @@ export { PluginsPlusService, SERVICE_NAME } from './core/registry.ts'
 export { registerRoutes } from './core/rpc.ts'
 export { COMPONENTS, componentById, ownedPipelineRowIds } from './core/components.ts'
 export type { ComponentDescriptor } from './core/components.ts'
-export { mergeRows, planPreset, reconcile } from './core/takeover.ts'
-export type { ComponentIntent, PlanInput, PresetPlan, ReconcileReport } from './core/takeover.ts'
+export {
+  createPresetBaseline,
+  mergeRows,
+  parseTakeoverBaseline,
+  planPreset,
+  reconcile,
+  serializeTakeoverBaseline,
+} from './core/takeover.ts'
+export type {
+  BaselineRow,
+  ComponentIntent,
+  PlanInput,
+  PresetBaseline,
+  PresetPlan,
+  ReconcileReport,
+  TakeoverBaseline,
+} from './core/takeover.ts'
 export { hasBuiltinRow, readCompositions, rowsOf, PRESET_MODULE } from './core/composition.ts'
 export type { ConfigEditorLike, PresetComposition, PresetRow } from './core/composition.ts'
 export {
@@ -54,7 +73,9 @@ export {
   listLegacyFiles,
   mergeMigrationComponents,
   readLegacyConfigs,
+  readLegacyConfigsWithErrors,
 } from './core/legacy.ts'
+export type { LegacyConfigError, LegacyConfigRead } from './core/legacy.ts'
 
 /** Bundle package name, as `package.json` publishes it. */
 export const PACKAGE_NAME = '@sidleo3/dsh-plugins-plus'
@@ -96,6 +117,13 @@ interface BundleState {
   lastError?: string
 }
 
+/** One queued engine pass and the manual callers waiting for its report. */
+interface EngineJob {
+  reason: string
+  manual: boolean
+  waiters: Array<(report: ReconcileReport | undefined) => void>
+}
+
 /**
  * Register the core row.
  * @param ctx - the row's context.
@@ -107,17 +135,24 @@ export function apply(ctx: Context, config: PluginsPlusConfig): void {
 
   // We ship our own configuration pages, so the generic schema-derived form
   // must not also claim this entry. The policy is keyed by the fiber of the ROW
-  // itself: the settings service reads `presentations.get(entry.fiber)`, so
-  // passing the inject child's fiber would register a policy nothing reads.
+  // itself: DSH 0.2 reads `presentations.get(entry.fiber)` and 0.4 reads
+  // `entry.fiber.ctx.fiber`; passing the row's own fiber (`ctx.fiber`) resolves
+  // to the same row on both lines. The configure() disposer is owned by the
+  // injected fiber's effect so the settings presentation table does not retain
+  // an unloaded core fiber.
   ctx.inject(['settings'], sctx => {
     const settings = sctx.get('settings') as
       | { configure?: (presentation: { auto: boolean }, owner?: unknown) => unknown }
       | undefined
-    try {
-      settings?.configure?.({ auto: false }, ctx.fiber)
-    } catch (error) {
-      ctx.logger?.warn?.(`[dsh-plugins-plus] settings.configure failed: ${String(error)}`)
-    }
+    sctx.effect(() => {
+      try {
+        const dispose = settings?.configure?.({ auto: false }, ctx.fiber)
+        return typeof dispose === 'function' ? (dispose as () => void) : () => {}
+      } catch (error) {
+        ctx.logger?.warn?.(`[dsh-plugins-plus] settings.configure failed: ${String(error)}`)
+        return () => {}
+      }
+    })
   })
 
   ctx.inject(['configEditor'], ectx => {
@@ -132,6 +167,16 @@ export function apply(ctx: Context, config: PluginsPlusConfig): void {
       log: async () => logText(service, state),
       reconcile: async () => {
         const report = await service.requestReconcileNow('manual')
+        if (report === undefined) {
+          return { ok: false, error: '接管引擎不可用或本次执行失败，详情见服务端日志' }
+        }
+        if (report.failures.length > 0) {
+          return {
+            ok: false,
+            error: `有 ${report.failures.length} 个写入失败，详情见服务端日志`,
+            written: report.written,
+          }
+        }
         return { ok: true, report }
       },
     })
@@ -145,7 +190,16 @@ export function apply(ctx: Context, config: PluginsPlusConfig): void {
   const events = ctx as unknown as {
     on(name: string, listener: (...args: unknown[]) => void): unknown
   }
-  events.on('loader/volatile-update', () => {
+  events.on('loader/volatile-update', (...args: unknown[]) => {
+    // The engine's own baseline write is a volatile-only commit on the core
+    // row; ignoring it avoids scheduling a redundant pass (and a potential
+    // reconcile loop if the baseline did not converge).
+    const paths = args[0]
+    if (
+      Array.isArray(paths)
+      && paths.length > 0
+      && paths.every(path => Array.isArray(path) && path.length === 1 && path[0] === 'takeoverBaseline')
+    ) return
     service.announce('config')
   })
 
@@ -172,8 +226,10 @@ function startEngine(
   state: BundleState,
 ): void {
   let timer: ReturnType<typeof setTimeout> | undefined
-  let running: Promise<ReconcileReport | undefined> | undefined
-  let queued = false
+  let disposed = false
+  const jobs: EngineJob[] = []
+  let activePass: Promise<ReconcileReport | undefined> | undefined
+  let pumping = false
   let migrated = false
   let retries = 0
   let migrationAttempts = 0
@@ -194,10 +250,22 @@ function startEngine(
       if (selection === undefined) return { mode: 'none', presets: [] }
       return { mode: selection.mode, presets: selection.presets }
     },
+    baseline: () => service.baselineRaw(),
+    writeBaseline: async baseline => {
+      if (disposed) return
+      const coreEntry = editor.entries().find(entry => entry.options.name === PACKAGE_NAME)
+      if (coreEntry === undefined) throw new Error('core configuration entry is not available')
+      await editor.edit(coreEntry as Parameters<ConfigEditorLike['edit']>[0], current => {
+        if (disposed) return current
+        return { ...current, takeoverBaseline: baseline }
+      })
+    },
+    cancelled: () => disposed,
     log,
   }
 
   async function performPass(reason: string): Promise<ReconcileReport | undefined> {
+    if (disposed) return undefined
     // The WHOLE pass runs outside DSH's hot-reload transaction. A Settings write
     // (and the plugin-manager write that installs this bundle) leaves the
     // transaction flag set on every callback scheduled from it, and both the
@@ -207,6 +275,7 @@ function startEngine(
     return outsideHmrTransaction(ctx, async () => {
       try {
         let compositions = await readCompositions(ctx)
+        if (disposed) return undefined
         if (!migrated) {
           const snapshot = service.snapshot()
           const outcome = await migrateOnce(
@@ -214,7 +283,9 @@ function startEngine(
             compositions,
             snapshot.legacyImport,
             snapshot.legacyBrowserImport,
+            () => disposed,
           )
+          if (disposed) return undefined
           if (outcome === undefined) {
             // Nothing to import (or no core entry yet): stop asking.
             migrated = true
@@ -223,7 +294,7 @@ function startEngine(
             if (outcome.notes.length > 0) for (const note of outcome.notes) log(`[dsh-plugins-plus] 迁移：${note}`)
             if (outcome.error === undefined) {
               migrated = true
-            } else if (migrationAttempts < RETRY_DELAYS_MS.length) {
+            } else if (!disposed && migrationAttempts < RETRY_DELAYS_MS.length) {
               // A refused write is worth another pass; the marker is only
               // written on success, so a restart retries too.
               const delay = RETRY_DELAYS_MS[migrationAttempts]
@@ -237,8 +308,10 @@ function startEngine(
           }
           // The migration writes the core row's own config; re-read before planning.
           compositions = await readCompositions(ctx)
+          if (disposed) return undefined
         }
         const report = await reconcile(deps, compositions, reason)
+        if (disposed) return report
         state.history.unshift(report)
         if (state.history.length > PASS_HISTORY) state.history.length = PASS_HISTORY
         state.lastError = undefined
@@ -255,48 +328,98 @@ function startEngine(
         return report
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        state.lastError = message
+        if (!disposed) state.lastError = message
         log(`[dsh-plugins-plus] 接管引擎失败：${message}`)
         return undefined
       }
     })
   }
 
-  async function runPass(reason: string): Promise<ReconcileReport | undefined> {
-    if (running !== undefined) {
-      queued = true
-      return running
+  /**
+   * Queue one pass. A manual request while a pass is running waits for (and
+   * runs after) that pass instead of receiving its stale report.
+   */
+  function requestPass(reason: string, manual: boolean): Promise<ReconcileReport | undefined> {
+    if (disposed) return Promise.resolve(undefined)
+    let job = jobs.length > 0 ? jobs[jobs.length - 1] : undefined
+    if (job === undefined) {
+      job = { reason, manual, waiters: [] }
+      jobs.push(job)
+    } else if (manual && !job.manual) {
+      job.reason = reason
+      job.manual = true
     }
-    running = performPass(reason)
+    let result: Promise<ReconcileReport | undefined> | undefined
+    if (manual) {
+      const target = job
+      result = new Promise(resolve => {
+        target.waiters.push(resolve)
+      })
+    }
+    if (!pumping) void pump()
+    return result ?? Promise.resolve(undefined)
+  }
+
+  async function pump(): Promise<void> {
+    if (pumping) return
+    pumping = true
     try {
-      return await running
-    } finally {
-      running = undefined
-      if (queued) {
-        queued = false
-        schedule('queued')
+      while (!disposed) {
+        const job = jobs.shift()
+        if (job === undefined) break
+        const pass = performPass(job.reason)
+        activePass = pass
+        let report: ReconcileReport | undefined
+        try {
+          report = await pass
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`[dsh-plugins-plus] 接管引擎失败：${message}`)
+          report = undefined
+        } finally {
+          if (activePass === pass) activePass = undefined
+        }
+        for (const resolve of job.waiters) resolve(report)
       }
+    } finally {
+      pumping = false
+      if (jobs.length > 0 && !disposed) void pump()
     }
   }
 
   function schedule(reason: string, delay = CONFIG_DEBOUNCE_MS): void {
+    if (disposed) return
     if (timer !== undefined) clearTimeout(timer)
     timer = setTimeout(() => {
       timer = undefined
-      void runPass(reason)
+      if (!disposed) void requestPass(reason, false)
     }, delay)
     // Never hold the process open for a debounce.
     ;(timer as unknown as { unref?: () => void }).unref?.()
   }
 
-  service.attachEngine({
+  const detach = service.attachEngine({
     trigger: reason => schedule(reason),
-    runNow: reason => runPass(reason),
+    runNow: reason => requestPass(reason, true),
   })
 
   ctx.effect(() => () => {
-    if (timer !== undefined) clearTimeout(timer)
-    return undefined
+    if (disposed) return undefined
+    disposed = true
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    for (const job of jobs.splice(0)) {
+      for (const resolve of job.waiters) resolve(undefined)
+    }
+    detach()
+    const active = activePass
+    if (active === undefined) return undefined
+    // Cordis 4.2 and 4.3 both await a promise returned from an effect
+    // disposer; waiting for the in-flight pass keeps a disposed core row from
+    // writing the profile after its services/dependencies are gone.
+    return active.then(() => undefined, () => undefined)
   })
 
   // First pass after the activator rows have had their chance to register.
@@ -315,6 +438,7 @@ function startEngine(
  * @param compositions - presets read before the first pass.
  * @param legacyImport - recorded timestamp of the original import, empty when none.
  * @param legacyBrowserImport - recorded timestamp of the browser settings import, empty when none.
+ * @param cancelled - returns true once the core row's engine is disposing.
  * @returns the migration report, or undefined when there was nothing to do.
  */
 async function migrateOnce(
@@ -322,6 +446,7 @@ async function migrateOnce(
   compositions: readonly PresetComposition[],
   legacyImport: string,
   legacyBrowserImport: string,
+  cancelled: () => boolean,
 ): Promise<MigrationReport | undefined> {
   const needGeneral = legacyImport.length === 0
   const needBrowser = legacyBrowserImport.length === 0
@@ -349,19 +474,25 @@ async function migrateOnce(
     : undefined
   const pending: {
     readonly markerField: 'legacyImport' | 'legacyBrowserImport'
-    readonly seed: ReturnType<typeof buildMigrationSeed>
+    readonly seed: MigrationSeed
   }[] = []
   for (const [markerField, seed] of [
     ['legacyImport', generalSeed],
     ['legacyBrowserImport', browserSeed],
   ] as const) {
     if (seed === undefined) continue
-    if ((seed.readFiles ?? []).length === 0 && seed.components === undefined) continue
+    const hasErrors = (seed.errors ?? []).length > 0
+    if ((seed.readFiles ?? []).length === 0 && seed.components === undefined && !hasErrors) continue
     pending.push({ markerField, seed })
   }
   if (pending.length === 0) return undefined
 
   const notes = pending.flatMap(item => [...item.seed.notes])
+  const seedErrors = pending.flatMap(item => item.seed.errors ?? [])
+  // A marker is only recorded for a group whose legacy files were all read
+  // successfully; a corrupt/unreadable file keeps the marker empty so the
+  // import retries on the next pass/start after the file is fixed.
+  const markers = pending.filter(item => (item.seed.errors ?? []).length === 0)
   const mergedComponents: Record<string, Record<string, unknown>> = {}
   for (const item of pending) {
     for (const [componentId, values] of Object.entries(item.seed.components ?? {})) {
@@ -369,11 +500,19 @@ async function migrateOnce(
     }
   }
   const stamp = new Date().toISOString()
+  const seedError = seedErrors.length > 0
+    ? seedErrors.map(error => `${error.componentId} 旧配置无法读取：${error.path}`).join('; ')
+    : undefined
+  if (markers.length === 0 && Object.keys(mergedComponents).length === 0) {
+    return { at: stamp, notes, error: seedError }
+  }
+  if (cancelled()) return undefined
   try {
     const entry = coreEntry as Parameters<ConfigEditorLike['edit']>[0]
     await editor.edit(entry, current => {
+      if (cancelled()) return current
       const next: Record<string, unknown> = { ...current }
-      for (const item of pending) next[item.markerField] = stamp
+      for (const item of markers) next[item.markerField] = stamp
       if (Object.keys(mergedComponents).length > 0) {
         const currentComponents = (current.components as Record<string, unknown> | undefined) ?? {}
         next.components = mergeMigrationComponents(currentComponents, [mergedComponents])
@@ -382,7 +521,7 @@ async function migrateOnce(
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    return { at: stamp, notes, error: message }
+    return { at: stamp, notes, error: seedError === undefined ? message : `${message}; ${seedError}` }
   }
 
   for (const item of pending) {
@@ -390,7 +529,7 @@ async function migrateOnce(
       notes.push(`已读取 ${path}（原文件保留，确认无用后可自行删除）`)
     }
   }
-  return { at: stamp, notes }
+  return { at: stamp, notes, ...(seedError === undefined ? {} : { error: seedError }) }
 }
 
 /** Compose the status payload the configuration page renders. */

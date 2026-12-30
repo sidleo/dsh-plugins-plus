@@ -22,9 +22,14 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, UserMessage } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult, ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import { pluginsPlusService } from '../../core/registry.ts'
-import { DEFAULT_CONFIG, normalizeConfig, type InstructionScanConfig } from './config.ts'
-import { scanDirectories, scanDisplayBase } from './discovery.ts'
 import {
+  DEFAULT_CONFIG,
+  normalizeConfig,
+  type InstructionScanConfig,
+} from './config.ts'
+import { buildScanDirectories, scanDirectories, scanDisplayBase } from './discovery.ts'
+import {
+  findProjectRoot,
   loadBaselineInstructionSet,
   userGlobalDisplayPath,
 } from './files.ts'
@@ -132,12 +137,79 @@ function parentToken(parent: ToolExecution['parent']): ToolExecutionToken | unde
   return (parent as { readonly token?: ToolExecutionToken }).token
 }
 
+/** Host handle carried by DSH 0.4 tool executions and working-directory projections. */
+interface HostRef {
+  readonly id: string
+  readonly cwd: string | undefined
+}
+
+/** Structural view of the DSH 0.4 `workingDirectory` service; absent on older hosts. */
+interface WorkingDirectoryLike {
+  get?(session: Session): unknown
+  host?(session: Session): unknown
+  ensure?(agent: Agent, signal?: AbortSignal): Promise<unknown>
+}
+
+function hostRef(value: unknown): HostRef | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const id = (value as { id?: unknown }).id
+  if (typeof id !== 'string' || id.length === 0) return undefined
+  const cwd = (value as { cwd?: unknown }).cwd
+  return { id, cwd: typeof cwd === 'string' ? cwd : undefined }
+}
+
+function sameHost(left: HostRef | undefined, right: HostRef | undefined): boolean {
+  return left?.id === right?.id && left?.cwd === right?.cwd
+}
+
+function workingDirectoryService(ctx: Context): WorkingDirectoryLike | undefined {
+  return ctx.get('workingDirectory') as unknown as WorkingDirectoryLike | undefined
+}
+
+/** Current execution host for a session, or undefined for the local machine. */
+function sessionHost(ctx: Context, session: Session): HostRef | undefined {
+  const workingDirectory = workingDirectoryService(ctx)
+  if (workingDirectory === undefined || typeof workingDirectory.host !== 'function') return undefined
+  try {
+    return hostRef(workingDirectory.host(session))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolve the live session directory: DSH 0.4's workingDirectory projection
+ * follows workspace-root/change events, while older hosts only carry the
+ * creation-metadata header cwd.
+ */
+async function resolveSessionCwd(ctx: Context, agent: Agent, signal: AbortSignal): Promise<string> {
+  const session = agent.session
+  const workingDirectory = workingDirectoryService(ctx)
+  if (workingDirectory === undefined) return session.header.cwd ?? process.cwd()
+  let projected: string | undefined
+  if (typeof workingDirectory.get === 'function') {
+    try {
+      const value = workingDirectory.get(session)
+      if (typeof value === 'string' && value.length > 0) projected = value
+    } catch { /* fall through to ensure/header */ }
+  }
+  if (typeof workingDirectory.ensure === 'function') {
+    try {
+      const value = await workingDirectory.ensure(agent, signal)
+      if (typeof value === 'string' && value.length > 0) return value
+    } catch {
+      signal.throwIfAborted()
+    }
+  }
+  return projected ?? session.header.cwd ?? process.cwd()
+}
+
 /**
  * Baseline identity: any change in the effective config or the scanned
  * directory set invalidates a resumed baseline.
  */
-function baselineIdentity(config: InstructionScanConfig, cwd: string): string {
-  const dirs = scanDirectories(config, cwd).map(dir => dir.dir)
+function baselineIdentity(config: InstructionScanConfig, cwd: string, projectRoot: string): string {
+  const dirs = buildScanDirectories(config, cwd, projectRoot).map(dir => dir.dir)
   return JSON.stringify({
     dirs,
     scanCwd: config.scanCwd,
@@ -162,7 +234,8 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     excludedScopes: ReadonlySet<string>
   }>()
   const projectionLifecycle = new AbortController()
-  type ProjectionTouch = { agent: Agent; path: string }
+  type ProjectionTouch = { agent: Agent; path: string; host: HostRef | undefined }
+  const unsupportedHostWarned = new WeakMap<Session, string>()
   const executionTouches = new Map<ToolExecutionToken, ProjectionTouch[]>()
   ctx.effect(
     () => () => {
@@ -188,23 +261,43 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     // Read the live settings per injection: a Settings edit therefore takes
     // effect on the very next pre-step, no restart needed.
     const cfg = readConfig(ctx, fallbackConfig)
-    if (cfg.maxBytes <= 0 || !Number.isFinite(cfg.maxBytes)) {
+    if (cfg.maxBytes <= 0 || cfg.maxSourceBytes <= 0
+      || !Number.isFinite(cfg.maxBytes) || !Number.isFinite(cfg.maxSourceBytes)) {
       return undefined
     }
+    const host = sessionHost(ctx, agent.session)
+    if (host !== undefined) {
+      // DSH 0.4 execution hosts read their own checkout and home; reading this
+      // host's files for them would inject the wrong instructions. Remote
+      // snapshots need the exec-host protocol, which this bundle does not link
+      // yet, so skip safely and record the unsupported target once per switch.
+      if (unsupportedHostWarned.get(agent.session) !== host.id) {
+        unsupportedHostWarned.set(agent.session, host.id)
+        ctx.logger.warn(
+          'agent-instructions-plus: workspace instructions are skipped on execution host %s because remote instruction loading is unavailable',
+          host.id,
+        )
+      }
+      return undefined
+    }
+    unsupportedHostWarned.delete(agent.session)
     const fs = ctx.get('fs')
     if (fs === undefined) return undefined
     const content: UserMessage['content'][number][] = []
     const changes: AgentInstructionChange[] = []
     let desiredBaseline = false
     const authorityMessages = [...claimed]
-    /* v8 ignore next -- normal agents carry an absolute session cwd. */
-    const cwd = agent.session.header.cwd ?? process.cwd()
-    const identity = baselineIdentity(cfg, cwd)
+    const cwd = await resolveSessionCwd(ctx, agent, signal)
+    const projectRoot = cfg.scanProject
+      ? await findProjectRoot(cwd, cfg.projectRootMarkers, fs, signal)
+      : cwd
+    const identity = baselineIdentity(cfg, cwd, projectRoot)
+    const ownPending = pending.filter(isOwnInjection)
     const prepared = baselinePreparations.get(agent.session)
     // Reuse a queued projection only while it describes the same baseline
     // semantics; a settings edit (file names, scan layers, budgets) must
     // recompose instead of replaying the old message.
-    if (touchedPaths.length === 0 && pending.length > 0 && prepared?.identity === identity) return pending[0]
+    if (touchedPaths.length === 0 && ownPending.length > 0 && prepared?.identity === identity) return ownPending[0]
     const visibleBaseline = visibleBaselineSource(agent, authorityMessages)
     const baselinePresent = visibleBaseline !== undefined
     const keepVisibleBaseline = visibleBaseline?.baselineIdentity === identity
@@ -217,6 +310,7 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
       const instructions = await loadBaselineInstructionSet(cfg, cwd, fs, {
         replacePreviousBaseline,
         signal,
+        projectRoot,
       })
       const baseline = baselineInstructionState(instructions?.included ?? [])
       const observedBaseline = baselineInstructionState(instructions?.observed ?? [])
@@ -278,8 +372,10 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
       instructionVersions,
       fs,
       {
+        cwd,
+        projectRoot,
         authorityMessages,
-        scopeMessages: pending,
+        scopeMessages: ownPending,
         includeBaselineScopes: keepVisibleBaseline,
         ...keepVisibleBaseline ? { excludedBaselineScopes } : {},
         touchedPaths,
@@ -339,20 +435,22 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     agent: Agent,
     signal: AbortSignal,
     claimed: readonly UserMessage[],
-    touchedPaths: readonly string[] = [],
+    touches: readonly ProjectionTouch[] = [],
   ): Promise<void> => {
     const pending = agent.inbox.nextStep.filter(isWorkspaceContext)
+    const host = sessionHost(ctx, agent.session)
+    const touchedPaths = touches
+      .filter(touch => sameHost(touch.host, host))
+      .map(touch => touch.path)
     const desired = await compose(agent, signal, claimed, pending, touchedPaths)
     signal.throwIfAborted()
     syncInbox(agent, claimed, desired)
   }
 
-  const queueProjection = (
-    agent: Agent,
-    touchedPath: string,
-  ): void => {
+  const queueProjection = (touch: ProjectionTouch): void => {
+    const { agent } = touch
     const previous = projectionTails.get(agent) ?? Promise.resolve()
-    const current = previous.then(() => composeAndSync(agent, projectionLifecycle.signal, [], [touchedPath]))
+    const current = previous.then(() => composeAndSync(agent, projectionLifecycle.signal, [], [touch]))
       .catch((error: unknown) => {
         if (!projectionLifecycle.signal.aborted) ctx.logger.warn('workspace instruction refresh failed: %o', error)
       })
@@ -382,7 +480,7 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
   const projectTouch = (touch: ProjectionTouch): void => {
     const session = touch.agent.session
     if (!stepIsOpen(session)) {
-      queueProjection(touch.agent, touch.path)
+      queueProjection(touch)
       return
     }
     const pending = stepTouches.get(session)
@@ -404,7 +502,7 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     const pending = stepTouches.get(session)
     if (pending === undefined) return
     stepTouches.delete(session)
-    for (const touch of pending) queueProjection(touch.agent, touch.path)
+    for (const touch of pending) queueProjection(touch)
   })
 
   ctx.on('agent/pre-step', async (
@@ -424,12 +522,16 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     const cleanMessages = decisionMessages.filter((message: UserMessage) => (
       !isWorkspaceContext(message) || isOwnInjection(message)
     ))
-    const decisionCleaned: PreStepDecision = cleanMessages.length === decisionMessages.length
+    const decisionCleaned: PreStepDecision = decision.kind !== 'enter' || cleanMessages.length === decisionMessages.length
       ? decision
-      : { kind: 'enter', messages: cleanMessages }
+      : { ...decision, messages: cleanMessages }
     // An empty first entry owns a no-step turn; keep context pending instead
     // of turning it into a standalone request. Later entries may be tool continuations.
-    if (decisionCleaned.kind === 'reject' || (step === 1 && decisionCleaned.messages.length === 0)) {
+    if (decisionCleaned.kind === 'reject') {
+      syncInbox(agent, messages, desired)
+      return decisionCleaned
+    }
+    if (step === 1 && decisionCleaned.messages.length === 0) {
       syncInbox(agent, messages, desired)
       return decisionCleaned
     }
@@ -443,7 +545,7 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     // precedes it and the driver-appended runtime context follows it.
     const lastClaimedIndex = decisionCleaned.messages.findLastIndex(message => messages.includes(message))
     const entered = decisionCleaned.messages.toSpliced(lastClaimedIndex + 1, 0, desired)
-    return { kind: 'enter', messages: entered }
+    return { ...decisionCleaned, messages: entered }
   })
 
   ctx.on('tools/result', (exec: ToolExecution, result: ToolExecutionResult) => {
@@ -451,7 +553,9 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
     executionTouches.delete(exec.token)
     if (!result.isError && exec.agent !== undefined && !exec.signal.aborted) {
       const ownPath = filePathFromExecution(exec)
-      if (ownPath !== undefined) touches.push({ agent: exec.agent, path: ownPath })
+      if (ownPath !== undefined) {
+        touches.push({ agent: exec.agent, path: ownPath, host: hostRef((exec as { host?: unknown }).host) })
+      }
     }
     const parent = parentToken(exec.parent)
     if (parent !== undefined) {
@@ -466,5 +570,19 @@ export function apply(ctx: Context, config: Partial<InstructionScanConfig> = {})
   })
 }
 
-/** Re-export the helpers used by the host entry and by `pnpm smoke`. */
-export { loadBaselineInstructionSet, scanDirectories, scanDisplayBase, userGlobalDisplayPath }
+/** Re-export the helpers used by the host entry, tests, and `pnpm smoke`. */
+export {
+  loadBaselineInstructionSet,
+  scanDirectories,
+  scanDisplayBase,
+  userGlobalDisplayPath,
+  normalizeConfig,
+  buildScanDirectories,
+  reconcileInstructionContext,
+  baselineInstructionState,
+  workspaceContextMessage,
+}
+export { expandHomePath, resolveDshHome, resolveAgentsHome } from './config.ts'
+export { renderWorkspaceInstructionSet, renderInstructionChanges } from './render.ts'
+export { instructionContentSha1, trimmedInstructionDigest } from './digest.ts'
+export { discoverInstructionFiles, previewRoots } from './discovery.ts'

@@ -12,15 +12,16 @@ import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { FileSystem, FsInfo, FsTarget, FsVersion } from '@deepseek-ai/dsh-fs'
-import type { InstructionScanConfig } from './config.ts'
+import { globalHomeDisplay, type InstructionScanConfig } from './config.ts'
 import { trimmedInstructionDigest } from './digest.ts'
-import { scanDirectories } from './discovery.ts'
+import { buildScanDirectories } from './discovery.ts'
 import {
   AGENTS_GLOBAL_DIRECTORY,
   escapeProjectDisplayPath,
   instructionCandidateGroup,
   renderWorkspaceInstructionSet,
   scopeForDisplayPath,
+  USER_GLOBAL_DIRECTORY,
   USER_GLOBAL_FILE,
   type RenderedWorkspaceContext,
 } from './render.ts'
@@ -296,7 +297,6 @@ export interface RenderedInstructionSet {
 
 /** Display form for the user-global instruction file. */
 export function userGlobalDisplayPath(dshHome: string): string {
-  const home = dshHome.replace(/^~/, process.env.HOME ?? '~')
   return `${dshHome}/AGENTS.md`
 }
 
@@ -312,9 +312,7 @@ export function globalDisplayPath(
   directory: string,
   candidateName: string = USER_GLOBAL_FILE,
 ): string {
-  return directory === AGENTS_GLOBAL_DIRECTORY
-    ? `${config.agentsHome}/${candidateName}`
-    : `${config.dshHome}/${candidateName}`
+  return `${globalHomeDisplay(config, directory)}/${candidateName}`
 }
 
 /**
@@ -327,23 +325,27 @@ export function globalDisplayPath(
  * @param config - normalized plugin configuration.
  * @param cwd - absolute session working directory.
  * @param fileSystem - optional provider used instead of host filesystem reads.
- * @param options - cancellation and baseline-replacement flags.
+ * @param options - cancellation, baseline-replacement, and pre-resolved project root.
  * @returns rendered baseline and retained files, or undefined when nothing loads.
  */
 export async function loadBaselineInstructionSet(
   config: InstructionScanConfig,
   cwd: string,
   fileSystem?: FileSystem,
-  options: { signal?: AbortSignal; replacePreviousBaseline?: boolean } = {},
+  options: { signal?: AbortSignal; replacePreviousBaseline?: boolean; projectRoot?: string } = {},
 ): Promise<RenderedInstructionSet | undefined> {
   if (config.maxBytes <= 0 || !Number.isFinite(config.maxBytes)) return undefined
   if (config.maxSourceBytes <= 0 || !Number.isFinite(config.maxSourceBytes)) return undefined
   const loaded: LoadedInstructionFile[] = []
   const seen = new Set<string>()
-  for (const dir of scanDirectories(config, cwd)) {
+  const projectRoot = options.projectRoot
+    ?? (config.scanProject
+      ? await findProjectRoot(cwd, config.projectRootMarkers, fileSystem, options.signal)
+      : resolve(cwd))
+  for (const dir of buildScanDirectories(config, cwd, projectRoot)) {
     const isGlobalLayer = dir.source === 'global' || dir.source === 'agents-global'
     const directory = isGlobalLayer
-      ? dir.source === 'agents-global' ? AGENTS_GLOBAL_DIRECTORY : 'user-global'
+      ? dir.source === 'agents-global' ? AGENTS_GLOBAL_DIRECTORY : USER_GLOBAL_DIRECTORY
       : dir.scope
     const candidates = [...config.instructionFileCandidates, ...config.localInstructionFileCandidates]
     for (const candidate of candidates) {

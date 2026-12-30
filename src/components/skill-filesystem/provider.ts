@@ -2,24 +2,25 @@
  * skill-filesystem-plus shared provider logic — @sidleo3/skill-filesystem-plus
  *
  * Builds the SkillProvider implementation and the scan helpers. Both the host
- * entry (for RPC previews) and the per-preset row (src/preset.ts) construct
- * providers from this module, so discovery behavior stays identical wherever
- * the plugin is composed.
+ * entry (for RPC previews) and the legacy preset row (src/preset.ts) re-export
+ * helpers from this module, so discovery behavior stays identical wherever the
+ * plugin is composed.
  *
  * @module @sidleo3/skill-filesystem-plus/provider
  */
 
-import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { parseDocument } from 'yaml'
 import type { SkillProvider, SkillProviderControl, SkillCandidate, SkillDefinition } from '@deepseek-ai/dsh-skill'
 import type { SkillScanConfig } from './config.ts'
 
 /** Minimal `ctx`-provided `fs` surface used by the provider. */
 export interface ProviderFs {
-  resolve(p: string): Promise<unknown>
-  stat(t: unknown): Promise<unknown>
-  readText(t: unknown): Promise<string>
-  listDir(t: unknown): Promise<Array<{ type: string; name: string; target: { displayPath: string } }>>
+  resolve(p: string, opts?: { signal?: AbortSignal }): Promise<unknown>
+  stat(t: unknown, signal?: AbortSignal): Promise<unknown>
+  readText(t: unknown, signal?: AbortSignal): Promise<string>
+  listDir(t: unknown, signal?: AbortSignal): Promise<Array<{ type: string; name: string; target: { displayPath: string } }>>
 }
 
 /** Minimal host-context shape this provider reads (fs, dshHomePath). */
@@ -39,7 +40,7 @@ export interface ParsedSkill {
   path: string
 }
 
-/** A function that resolves the DSH home directory (e.g. `~/.dsh`), or undefined. */
+/** A function that resolves one of the user-data roots, or undefined when unavailable. */
 export type HomeResolver = () => string | undefined
 
 /**
@@ -153,10 +154,13 @@ function rejectLegacyInvocationKey(data: Record<string, unknown>, legacy: string
 export async function decodeSkill(
   fs: ProviderFs | undefined,
   path: string | undefined,
+  signal?: AbortSignal,
 ): Promise<ParsedSkill | undefined> {
   if (fs === undefined || path === undefined) return undefined
+  if (signal?.aborted) return undefined
   let raw: string
-  try { raw = await fs.readText(await fs.resolve(path)) } catch { return undefined }
+  const resolveOpts = signal === undefined ? undefined : { signal }
+  try { raw = await fs.readText(await fs.resolve(path, resolveOpts), signal) } catch { return undefined }
   const parsed = parseFrontmatter(raw)
   if (parsed === undefined) return undefined
   const { data } = parsed
@@ -182,17 +186,34 @@ export async function decodeSkill(
   }
 }
 
-export async function listRoot(
+interface ListRootResult { skills: ParsedSkill[]; complete: boolean }
+
+/**
+ * List one root and report whether a failed read makes the observation
+ * incomplete. An absent root is complete (there are simply no skills there);
+ * permission/I/O failures and abort are not, so the registry will not cache a
+ * half-read catalog.
+ */
+async function listRootDetailed(
   fs: ProviderFs | undefined,
   rootPath: string,
-): Promise<ParsedSkill[]> {
-  const out: ParsedSkill[] = []
-  if (fs === undefined) return out
+  signal?: AbortSignal,
+): Promise<ListRootResult> {
+  if (fs === undefined) return { skills: [], complete: false }
+  if (signal?.aborted) return { skills: [], complete: false }
   let target
-  try { target = await fs.resolve(rootPath) } catch { return out }
-  if ((await fs.stat(target)) === undefined) return out
+  const resolveOpts = signal === undefined ? undefined : { signal }
+  try { target = await fs.resolve(rootPath, resolveOpts) } catch { return { skills: [], complete: false } }
+  let info
+  try { info = await fs.stat(target, signal) } catch { return { skills: [], complete: false } }
+  if (info === undefined) return { skills: [], complete: true }
+  const infoType = typeof info === 'object' && info !== null && 'type' in info
+    ? (info as { type?: unknown }).type
+    : undefined
+  if (infoType !== undefined && infoType !== 'directory') return { skills: [], complete: true }
   let entries
-  try { entries = await fs.listDir(target) } catch { return out }
+  try { entries = await fs.listDir(target, signal) } catch { return { skills: [], complete: false } }
+  const skills: ParsedSkill[] = []
   for (const entry of entries) {
     // Dot-entries are never skills: they are tooling state and editor/backup
     // residue that happens to sit beside real skills. A directory like
@@ -204,59 +225,105 @@ export async function listRoot(
     // entries listed here.
     if (entry.name.startsWith('.')) continue
     if (entry.type === 'directory') {
-      const s = await decodeSkill(fs, join(entry.target.displayPath, 'SKILL.md'))
-      if (s) out.push(s)
+      const s = await decodeSkill(fs, join(entry.target.displayPath, 'SKILL.md'), signal)
+      if (s) skills.push(s)
     } else if (entry.type === 'file' && entry.name.endsWith('.md')) {
-      const s = await decodeSkill(fs, entry.target.displayPath)
-      if (s) out.push(s)
+      const s = await decodeSkill(fs, entry.target.displayPath, signal)
+      if (s) skills.push(s)
     }
   }
-  return out
+  return { skills, complete: true }
+}
+
+export async function listRoot(
+  fs: ProviderFs | undefined,
+  rootPath: string,
+  signal?: AbortSignal,
+): Promise<ParsedSkill[]> {
+  return (await listRootDetailed(fs, rootPath, signal)).skills
 }
 
 export interface ScanDeps {
   /** Optional `fs` service; absent disables all filesystem reads. */
   fs?: ProviderFs
-  /** Resolve the USER home directory (global-layer base `~/<parentDir>/skills`). */
+  /** Resolve the OS user home; non-standard parent dirs scan `<home>/<name>/skills`. */
   home?: HomeResolver
+  /** Resolve the DSH home; the `.dsh` global parent scans `<dshHome>/skills`. */
+  dshHome?: HomeResolver
+  /** Resolve the shared agents home; the `.agents` global parent scans `<agentsHome>/skills`. */
+  agentsHome?: HomeResolver
   /**
    * Called with the resolved roots on every discovery, so a watcher can follow
    * the current scan layers (they change when the user edits the config).
+   * Returns false (or rejects) when a root could not be watched, which makes
+   * the discovery incomplete so the next lookup retries the watch.
    */
-  onRoots?: (roots: readonly SkillRoot[]) => void
+  onRoots?: (
+    roots: readonly SkillRoot[],
+    owner: string | undefined,
+  ) => void | boolean | Promise<void | boolean>
+}
+
+/**
+ * Rank contract shared with `@deepseek-ai/dsh-skill` (`RUNTIME_RANK = 250`,
+ * `BUNDLED_SKILL_RANK = 600`; keep these in sync with that package): lower
+ * ranks win a duplicate name *within one layer*, and a nearer layer replaces a
+ * farther one outright. Project/cwd roots must stay below 250 so a project
+ * skill outranks runtime skills; user roots use the 400+ band below bundled
+ * skills. The built-in `skill-filesystem` provider wins same-name collisions
+ * in shipped presets through layer precedence, never through a higher number.
+ */
+const RUNTIME_RANK = 250
+const BUNDLED_SKILL_RANK = 600
+const CWD_RANK = 100
+const PROJECT_RANK = 200
+const PARENTS_RANK = 200
+const GLOBAL_RANK = 400
+const CWD_RANK_MAX = PROJECT_RANK - 1
+const PROJECT_RANK_MAX = RUNTIME_RANK - 1
+const GLOBAL_RANK_MAX = BUNDLED_SKILL_RANK - 1
+const MAX_PARENT_DEPTH = 24
+
+function clampedRank(base: number, offset: number, max: number): number {
+  return Math.min(base + offset, max)
 }
 
 export async function computeRoots(
   cfg: SkillScanConfig,
   cwd: string | undefined,
   deps: ScanDeps,
+  signal?: AbortSignal,
 ): Promise<SkillRoot[]> {
   const roots: SkillRoot[] = []
+  if (signal?.aborted) return roots
   const seen = new Set<string>()
-  // Roots the built-in provider already owns. In the augmenting composition the
-  // built-in row keeps running, so scanning its roots again would only add
-  // duplicate candidates for the registry to throw away.
-  const builtInRoots = new Set<string>()
-  const pushRoot = (base: string, rankBase: number, source: string): void => {
-    if (!base) return
+  const pushRoot = (
+    base: string | undefined,
+    source: string,
+    rankForPi: (pi: number) => number,
+    rootFor?: (name: string) => string | undefined,
+  ): void => {
+    if (base === undefined && rootFor === undefined) return
     for (let pi = 0; pi < cfg.parentDirs.length; pi++) {
       const name = cfg.parentDirs[pi].name
       if (name.includes('/') || name.includes('\\') || name === '.' || name === '..') continue
-      const root = join(base, name, 'skills')
-      if (builtInRoots.has(root)) continue
+      const root = rootFor !== undefined ? rootFor(name) : join(base as string, name, 'skills')
+      if (root === undefined || root.length === 0) continue
       if (seen.has(root)) continue
       seen.add(root)
-      roots.push({ root, rank: rankBase + pi, source })
+      roots.push({ root, rank: rankForPi(pi), source })
     }
   }
 
   async function pathExists(full: string): Promise<boolean> {
     if (deps.fs === undefined) return false
-    try { return (await deps.fs.stat(await deps.fs.resolve(full))) !== undefined } catch { return false }
+    const resolveOpts = signal === undefined ? undefined : { signal }
+    try { return (await deps.fs.stat(await deps.fs.resolve(full, resolveOpts), signal)) !== undefined } catch { return false }
   }
   async function projectRootOf(cwdPath: string): Promise<string> {
     let current = cwdPath
     for (let i = 0; i < 32; i++) {
+      if (signal?.aborted) return cwdPath
       if (await pathExists(join(current, '.git'))) return current
       const parent = dirname(current)
       if (parent === current) return cwdPath
@@ -265,31 +332,28 @@ export async function computeRoots(
     return cwdPath
   }
 
-  // The built-in provider scans `<projectRoot>/.dsh/skills`,
-  // `<projectRoot>/.agents/skills`, `<dshHome>/skills` and `<agentsHome>/skills`
-  // (first-party 0.3). Record them so the extra roots never duplicate them.
+  // Standard roots (`<cwd>/...`, `<projectRoot>/.dsh|/.agents`, `<dshHome>/skills`,
+  // `<agentsHome>/skills`) are scanned here as a fallback for presets that omit
+  // the built-in provider. In shipped presets the built-in registers a nearer
+  // layer and wins same-name collisions by layer precedence; equal ranks within
+  // one layer keep parentDirs order through the registry's localOrder.
   const projectRoot = cwd === undefined ? undefined : await projectRootOf(cwd)
-  const home = deps.home?.()
-  if (projectRoot !== undefined) {
-    builtInRoots.add(join(projectRoot, '.dsh', 'skills'))
-    builtInRoots.add(join(projectRoot, '.agents', 'skills'))
-  }
-  if (home !== undefined) {
-    builtInRoots.add(join(home, '.dsh', 'skills'))
-    builtInRoots.add(join(home, '.agents', 'skills'))
-  }
+  if (signal?.aborted) return []
+  const osHome = deps.home?.()
+  const dshHome = deps.dshHome?.() ?? (osHome === undefined ? undefined : join(osHome, '.dsh'))
+  const agentsHome = deps.agentsHome?.() ?? (osHome === undefined ? undefined : join(osHome, '.agents'))
 
-  // Ranks stay ABOVE every first-party rank (100/200/300/400/500/600) so a
-  // name collision always resolves to the built-in skill: this provider only
-  // contributes skills the built-in does not have.
-  if (cfg.scanCwd && cwd) pushRoot(cwd, 1000, 'cwd')
+  if (cfg.scanCwd && cwd) {
+    pushRoot(cwd, 'cwd', pi => clampedRank(CWD_RANK, pi, CWD_RANK_MAX))
+  }
   if (cwd) {
     if (cfg.scanProject) {
-      pushRoot(projectRoot ?? cwd, 1200, 'project')
+      pushRoot(projectRoot ?? cwd, 'project', pi => clampedRank(PROJECT_RANK, pi, PROJECT_RANK_MAX))
     } else if (cfg.scanParents) {
       let base = dirname(cwd)
-      for (let depth = 0; base && base.length > 1 && depth < 24; depth++) {
-        pushRoot(base, 1200 + depth, 'parents')
+      for (let depth = 0; base && base.length > 1 && depth < MAX_PARENT_DEPTH; depth++) {
+        const rank = clampedRank(PARENTS_RANK, depth, PROJECT_RANK_MAX)
+        pushRoot(base, 'parents', () => rank)
         const parent = dirname(base)
         if (parent === base) break
         base = parent
@@ -297,7 +361,11 @@ export async function computeRoots(
     }
   }
   if (cfg.scanGlobal) {
-    if (home !== undefined) pushRoot(home, 1400, 'global')
+    pushRoot(osHome, 'global', pi => clampedRank(GLOBAL_RANK, pi, GLOBAL_RANK_MAX), name => {
+      if (name === '.dsh') return dshHome === undefined ? undefined : join(dshHome, 'skills')
+      if (name === '.agents') return agentsHome === undefined ? undefined : join(agentsHome, 'skills')
+      return osHome === undefined ? undefined : join(osHome, name, 'skills')
+    })
   }
   roots.sort((a, b) => a.rank - b.rank)
   return roots
@@ -305,9 +373,8 @@ export async function computeRoots(
 
 /**
  * Build a SkillProvider over the current config. `readConfig` is called on
- * every `list` (and may be async, allowing the preset row to re-read the
- * persisted GUI config through `ctx.fs`), so GUI changes take effect on the
- * next catalog refresh without a restart.
+ * every `list` (and may be async), so config changes take effect on the next
+ * catalog refresh without a restart.
  */
 export function makeSkillProvider(
   readConfig: () => SkillScanConfig | Promise<SkillScanConfig>,
@@ -320,14 +387,29 @@ export function makeSkillProvider(
       const cfg = await readConfig()
       const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
       if (options.signal?.aborted) return []
-      const roots = await computeRoots(cfg, cwd, deps)
-      // Let the watcher follow the roots this scan actually used; it ignores
-      // the call when the set is unchanged.
-      try { deps.onRoots?.(roots) } catch { /* watching is best-effort */ }
+      // This global provider reads only the local host's filesystem through
+      // ctx.fs. A lookup naming a non-local execution host must not return
+      // local skills (nor a resourceBase that resolves resources locally);
+      // host-aware providers (the built-in filesystem provider) own those
+      // roots. Remote lookups are never cached by the registry, so an explicit
+      // empty complete observation states this provider contributes none.
+      const host = (options as { host?: string | undefined }).host
+      if (host !== undefined) return { candidates: [], complete: true }
+      const roots = await computeRoots(cfg, cwd, deps, options.signal)
+      if (options.signal?.aborted) return []
+      let complete = true
+      try {
+        const observed = await deps.onRoots?.(roots, cwd)
+        if (observed === false) complete = false
+      } catch {
+        complete = false
+      }
       const candidates: SkillCandidate[] = []
       for (const r of roots) {
-        if (options.signal?.aborted) return candidates
-        for (const skill of await listRoot(deps.fs, r.root)) {
+        if (options.signal?.aborted) return { candidates, complete: false }
+        const listed = await listRootDetailed(deps.fs, r.root, options.signal)
+        if (!listed.complete) complete = false
+        for (const skill of listed.skills) {
           const baseDir = skill.path.endsWith('SKILL.md')
             ? dirname(skill.path)
             : r.root
@@ -345,14 +427,16 @@ export function makeSkillProvider(
           })
         }
       }
-      return candidates
+      return complete ? candidates : { candidates, complete: false }
     },
-    async get(candidate): Promise<SkillDefinition | undefined> {
-      await readConfig()
+    async get(candidate, options): Promise<SkillDefinition | undefined> {
+      const host = (options as { host?: string | undefined }).host
+      if (host !== undefined) return undefined
+      if (options.signal?.aborted) return undefined
       const loc = candidate.locator as { root?: string; path?: string }
       const skillPath = loc?.path
       if (!skillPath) return undefined
-      const skill = await decodeSkill(deps.fs, skillPath)
+      const skill = await decodeSkill(deps.fs, skillPath, options.signal)
       if (!skill) return undefined
       const baseDir = skillPath.endsWith('SKILL.md') ? dirname(skillPath) : (loc.root ?? dirname(skillPath))
       return {
@@ -372,38 +456,82 @@ export function makeSkillProvider(
   return provider
 }
 
-/**
- * Resolve the DSH home (e.g. `~/.dsh`) from `dshHomePath` or environment
- * fallback. Used to locate the persisted config file.
- */
-export function resolveDshHome(ctx: ScanContext): string | undefined {
+/** Expand a leading `~`, `~/`, or `~\` against the OS home. */
+function expandHomePath(path: string): string {
+  if (path === '~') return homedir()
+  if (path.startsWith('~/') || path.startsWith('~\\')) return join(homedir(), path.slice(2))
+  return path
+}
+
+function envHomePath(name: string): string | undefined {
   try {
-    const hp = ctx.get('dshHomePath')
-    if (typeof hp === 'function') return String(hp())
-  } catch { /* fall through */ }
-  try {
-    const home = process.env.DSH_HOME?.trim() || process.env.HOME
-    return home ? join(home, '.dsh') : undefined
+    const raw = process.env[name]?.trim()
+    if (!raw) return undefined
+    return resolve(expandHomePath(raw))
   } catch {
     return undefined
   }
 }
 
 /**
- * Resolve the user home directory (e.g. `~`). Used as the base for the
- * global scan layer: `~/<parentDir>/skills` (`~/.dsh/skills`,
- * `~/.agents/skills`, `~/.pi/skills`, ...).
+ * Resolve the DSH home (`$DSH_HOME` or `~/.dsh`). Uses the registered
+ * `dshHomePath` helper when present (0.2–0.4), then `$DSH_HOME`, then
+ * `~/.dsh` — matching `@deepseek-ai/dsh-home-paths`.
  */
-export function resolveUserHome(ctx: ScanContext): string | undefined {
+export function resolveDshHome(ctx: ScanContext): string | undefined {
   try {
     const hp = ctx.get('dshHomePath')
-    if (typeof hp === 'function') return dirname(String(hp()))
+    if (typeof hp === 'function') {
+      const value = String(hp())
+      if (value.length > 0) return resolve(expandHomePath(value))
+    } else if (typeof hp === 'string' && hp.length > 0) {
+      return resolve(expandHomePath(hp))
+    }
   } catch { /* fall through */ }
+  const fromEnv = envHomePath('DSH_HOME')
+  if (fromEnv !== undefined) return fromEnv
   try {
-    const home = process.env.HOME
-    return home || undefined
+    return join(homedir(), '.dsh')
   } catch {
     return undefined
+  }
+}
+
+/**
+ * Resolve the shared agents home (`$DSH_AGENTS_HOME` or `~/.agents`). Older
+ * DSH releases do not expose a helper or environment override for this root,
+ * so the default falls back to `~/.agents`.
+ */
+export function resolveAgentsHome(ctx: ScanContext): string | undefined {
+  try {
+    const ap = ctx.get('agentsHomePath')
+    if (typeof ap === 'function') {
+      const value = String(ap())
+      if (value.length > 0) return resolve(expandHomePath(value))
+    } else if (typeof ap === 'string' && ap.length > 0) {
+      return resolve(expandHomePath(ap))
+    }
+  } catch { /* fall through */ }
+  const fromEnv = envHomePath('DSH_AGENTS_HOME')
+  if (fromEnv !== undefined) return fromEnv
+  try {
+    return join(homedir(), '.agents')
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolve the OS user home (e.g. `~`). Used as the base for non-standard
+ * global parent dirs: `~/<parentDir>/skills` (`~/.pi/skills`, ...). Standard
+ * `.dsh`/`.agents` parents are resolved through `resolveDshHome`/
+ * `resolveAgentsHome` instead so `DSH_HOME`/`DSH_AGENTS_HOME` are honored.
+ */
+export function resolveUserHome(_ctx: ScanContext): string | undefined {
+  try {
+    return homedir()
+  } catch {
+    return process.env.HOME || process.env.USERPROFILE || undefined
   }
 }
 

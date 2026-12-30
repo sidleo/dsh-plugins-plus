@@ -12,15 +12,27 @@
  *   browsers and also works while the phone is locked. The page itself is
  *   suspended then, so the page-level WebSocket cannot deliver anything.
  *
- * The socket is only opened once the component row is mounted and notification
- * permission is granted; without a subscriber the Host falls back to osascript
- * / notify-send, so notification delivery never depends on this half being
- * connected. Web Push is sent by the Host independently of the socket.
+ * The socket is opened whenever the component row is mounted, whether or not
+ * notification permission is granted: every page participates in focus
+ * presence, and the Host falls back to osascript / notify-send when no page
+ * can display notifications. Web Push is sent by the Host independently of
+ * the socket.
  *
  * The same WebSocket is also the focus-presence channel: every page (even
  * without notification permission) announces itself and answers the Host's
  * "which session is in front?" query. Foreground means the page is actually
  * rendering (two animation frames), not the unreliable iOS visibility APIs.
+ * The Host answers `notify-hello` with `notify-push-sync` so a page whose
+ * endpoint was dropped or whose VAPID key rotated re-subscribes instead of
+ * keeping a stale `pushActive` forever. When the Host has no stored
+ * subscription, a page-driven `registration.showNotification()` fallback
+ * still shows the alert; page-level notifications for the same event id are
+ * claimed once across tabs and carry the id as their Notification tag so a
+ * page fallback and a Web Push for the same event collapse into one alert.
+ *
+ * If the page's browser permission is revoked while the page is open, the
+ * Permissions API change listener and the next notification refresh the Host's
+ * `canNotify` state through `notify-hello`.
  */
 
 /** Subscription channel (must match the Host half). */
@@ -33,9 +45,13 @@ const SERVICE_WORKER_PATH = '/api/dsh-plugins-plus/notify/sw.js'
 const PENDING_CACHE = 'dsh-notify-pending'
 const PENDING_KEY = '/__dsh-notify-pending__'
 /** Build marker sent in notify-hello for host-side diagnostics. */
-const CLIENT_REVISION = 4
+const CLIENT_REVISION = 5
 /** Reconnect interval after a closed/failed connection. */
 const RETRY_MS = 3000
+/** Cross-tab claim table for events already shown by another page. */
+const SEEN_STORAGE_KEY = 'dsh-notify-seen'
+/** How long an event id stays claimed across tabs. */
+const SEEN_TTL_MS = 60_000
 
 /**
  * Start the page notification channel.
@@ -55,6 +71,14 @@ export function startNotify(ctx) {
   let pushBusy = false
   let permissionPending = false
   let pushEndpoint
+  let pushServerKey
+  let permissionStatus
+  let permissionStatusHandler
+  let lastAnnouncedCanNotify
+  /** Aborts the in-flight push key/subscribe requests on disposal. */
+  const lifetime = new AbortController()
+  /** Resolvers for in-flight two-frame foreground checks. */
+  const renderCancels = new Set()
 
   /** Mobile browsers need the Service Worker path; desktop keeps page notifications. */
   const mobileClient = () => {
@@ -125,13 +149,17 @@ export function startNotify(ctx) {
       }
       let settled = false
       let frames = 0
+      let timer
       const done = value => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
+        if (timer !== undefined) clearTimeout(timer)
+        renderCancels.delete(cancel)
         resolve(value)
       }
-      const timer = setTimeout(() => done(false), 150)
+      const cancel = () => done(false)
+      renderCancels.add(cancel)
+      timer = setTimeout(() => done(false), 150)
       const tick = () => {
         frames += 1
         if (frames >= 2) {
@@ -148,11 +176,13 @@ export function startNotify(ctx) {
     try {
       if (!socket || typeof socket.send !== 'function') return
       if (typeof socket.readyState === 'number' && socket.readyState !== 1) return
+      const canNotify = granted()
+      lastAnnouncedCanNotify = canNotify
       socket.send(
         JSON.stringify({
           type: 'notify-hello',
           endpoint: pushEndpoint,
-          canNotify: granted(),
+          canNotify,
           mobile: mobileClient(),
           client: CLIENT_REVISION,
         }),
@@ -167,6 +197,7 @@ export function startNotify(ctx) {
     if (typeof target.send !== 'function') return
     const requestId = typeof query.requestId === 'string' ? query.requestId : ''
     void renderingForeground().then(foreground => {
+      if (disposed) return
       try {
         target.send(
           JSON.stringify({
@@ -182,30 +213,156 @@ export function startNotify(ctx) {
     })
   }
 
+  /** Service Worker push display fallback for mobile pages when the page Notification API is unavailable. */
+  const showViaServiceWorker = async (message, body) => {
+    if (disposed) return false
+    if (typeof navigator === 'undefined' || !navigator.serviceWorker) return false
+    let registration
+    try {
+      if (typeof navigator.serviceWorker.getRegistration === 'function') {
+        registration = await navigator.serviceWorker.getRegistration()
+      }
+      if (!registration) {
+        registration = await new Promise(resolve => {
+          let settled = false
+          let timer
+          const finish = value => {
+            if (settled) return
+            settled = true
+            if (timer !== undefined) clearTimeout(timer)
+            resolve(value)
+          }
+          timer = setTimeout(() => finish(undefined), 1500)
+          Promise.resolve(navigator.serviceWorker.ready).then(finish, () => finish(undefined))
+        })
+      }
+    } catch {
+      return false
+    }
+    if (disposed || !registration || typeof registration.showNotification !== 'function') return false
+    try {
+      const options = { body }
+      if (typeof message.id === 'string' && message.id.length > 0) options.tag = message.id
+      options.data = { sessionId: typeof message.sessionId === 'string' ? message.sessionId : '' }
+      await registration.showNotification(message.title, options)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** Claim one event id across tabs so two windows do not both show the same alert. */
+  const claimNotification = id => {
+    if (typeof id !== 'string' || id.length === 0) return true
+    try {
+      if (typeof localStorage === 'undefined') return true
+      const now = Date.now()
+      let seen = {}
+      try {
+        const raw = localStorage.getItem(SEEN_STORAGE_KEY)
+        if (raw) {
+          const parsed = JSON.parse(raw)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) seen = parsed
+        }
+      } catch {
+        seen = {}
+      }
+      if (typeof seen[id] === 'number' && now - seen[id] < SEEN_TTL_MS) return false
+      seen[id] = now
+      const fresh = Object.keys(seen)
+        .filter(key => typeof seen[key] === 'number' && now - seen[key] < SEEN_TTL_MS)
+        .sort((a, b) => seen[b] - seen[a])
+        .slice(0, 50)
+      const next = {}
+      for (const key of fresh) next[key] = seen[key]
+      try {
+        localStorage.setItem(SEEN_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // Storage unavailable or full: the in-memory claim still dedupes this page.
+      }
+      return true
+    } catch {
+      return true
+    }
+  }
+
+  const releaseNotificationClaim = id => {
+    if (typeof id !== 'string' || id.length === 0) return
+    try {
+      if (typeof localStorage === 'undefined') return
+      const raw = localStorage.getItem(SEEN_STORAGE_KEY)
+      if (!raw) return
+      const seen = JSON.parse(raw)
+      if (!seen || typeof seen !== 'object' || Array.isArray(seen)) return
+      delete seen[id]
+      localStorage.setItem(SEEN_STORAGE_KEY, JSON.stringify(seen))
+    } catch {
+      // Best effort only.
+    }
+  }
+
   /** Show one notification; clicking focuses the window and jumps to the session. */
   const show = message => {
-    // Mobile browsers cannot construct page notifications; Web Push (below)
-    // shows the OS notification instead, so never attempt the page path there.
-    if (pushActive) return
-    if (!granted() || !message?.title) return
-    // Focus is already on DSH: the user is looking, do not disturb.
-    if (document.hasFocus()) return
-    const body = [message.subtitle, message.body].filter(Boolean).join('\n')
-    const notification = new Notification(message.title, { body })
-    notification.onclick = () => {
-      notification.close()
-      try {
-        window.focus()
-      } catch {
-        // Some environments do not allow script focus.
-      }
-      if (!message.sessionId) return
-      try {
-        ctx.get('uiWorkspace')?.openSession?.(message.sessionId)
-      } catch {
-        // Archived session or navigation in progress: ignore.
-      }
+    const allowed = granted()
+    if (!allowed) {
+      // Permission may have been revoked outside a gesture; tell the Host so its
+      // channel counts do not keep trusting an old hello.
+      if (lastAnnouncedCanNotify !== false) announceEndpoint()
+      return
     }
+    if (!message?.title) return
+    // Stay quiet only while the user is looking at the very session this
+    // message is about. A focused page showing another session is a
+    // background completion and must still notify: the Host skips mobile
+    // push while the desktop is unlocked, so silencing both drops the alert.
+    if (document.hasFocus()) {
+      const viewing = currentSessionId()
+      if (typeof message.sessionId !== 'string' || viewing === undefined || viewing === message.sessionId) return
+    }
+    const id = typeof message.id === 'string' && message.id.length > 0 ? message.id : undefined
+    if (!claimNotification(id)) return
+    const body = [message.subtitle, message.body].filter(Boolean).join('\n')
+    if (pushActive) {
+      // Web Push owns mobile alerts; also provide a page-driven SW fallback when
+      // the Host has no stored subscription (push.json was reset or rotated).
+      void showViaServiceWorker(message, body).then(showed => {
+        if (!showed) releaseNotificationClaim(id)
+      })
+      return
+    }
+    try {
+      const options = { body }
+      if (id) options.tag = id
+      const notification = new Notification(message.title, options)
+      notification.onclick = () => {
+        notification.close()
+        try {
+          window.focus()
+        } catch {
+          // Some environments do not allow script focus.
+        }
+        if (!message.sessionId) return
+        try {
+          ctx.get('uiWorkspace')?.openSession?.(message.sessionId)
+        } catch {
+          // Archived session or navigation in progress: ignore.
+        }
+      }
+    } catch {
+      // Notification constructor unsupported (mobile); fall back to the active SW.
+      void showViaServiceWorker(message, body).then(showed => {
+        if (!showed) releaseNotificationClaim(id)
+      })
+    }
+  }
+
+  /** Schedule exactly one reconnect attempt; repeated gestures must not pile timers up. */
+  const scheduleRetry = () => {
+    if (disposed || retryTimer !== undefined) return
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined
+      connect()
+    }, RETRY_MS)
   }
 
   /**
@@ -218,7 +375,7 @@ export function startNotify(ctx) {
     if (disposed || socket) return
     const connection = ctx.get('connection')
     if (!connection) {
-      retryTimer = setTimeout(connect, RETRY_MS)
+      scheduleRetry()
       return
     }
     let current
@@ -226,18 +383,26 @@ export function startNotify(ctx) {
       if (typeof connection.openWebSocket === 'function') {
         current = connection.openWebSocket(NOTIFY_SOCKET_PATH)
       } else {
-        // DSH 0.3 has no connection.openWebSocket. Its web UI is served over
-        // HTTP, so a same-origin native WebSocket still carries the signed
-        // session cookie to the Host's connection.admit check.
+        // Older hosts without connection.openWebSocket (0.2/custom); DSH
+        // 0.3.0-rc.4+ provides it. Their web UI is served over HTTP, so a
+        // same-origin native WebSocket still carries the signed session cookie
+        // to the Host's connection.admit check.
         const location = globalThis.location ?? globalThis.window?.location
-        if (typeof WebSocket !== 'function' || !location?.href) return
+        if (typeof WebSocket !== 'function' || !location?.href) {
+          scheduleRetry()
+          return
+        }
         const url = new URL(NOTIFY_SOCKET_PATH, location.href)
         url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
         current = new WebSocket(url.href)
       }
     } catch {
-      retryTimer = setTimeout(connect, RETRY_MS)
+      scheduleRetry()
       return
+    }
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer)
+      retryTimer = undefined
     }
     socket = current
     announceEndpoint()
@@ -257,6 +422,24 @@ export function startNotify(ctx) {
         replyFocusState(current, message)
         return
       }
+      if (message?.type === 'notify-push-sync') {
+        if (socket !== current || disposed) return
+        const endpointStored = message.endpointStored === true
+        const keyChanged =
+          typeof message.key === 'string' &&
+          typeof pushServerKey === 'string' &&
+          message.key !== pushServerKey
+        if (!endpointStored || keyChanged) {
+          // The Host lost this endpoint or rotated its VAPID key: drop the
+          // sticky pushActive state and subscribe again from scratch.
+          pushActive = false
+          pushEndpoint = undefined
+          void setupPush()
+        } else if (!pushActive && granted()) {
+          void setupPush()
+        }
+        return
+      }
       try {
         show(message)
       } catch {
@@ -265,7 +448,7 @@ export function startNotify(ctx) {
     })
     current.addEventListener('close', () => {
       if (socket === current) socket = undefined
-      if (!disposed) retryTimer = setTimeout(connect, RETRY_MS)
+      if (!disposed) scheduleRetry()
     })
   }
 
@@ -291,7 +474,11 @@ export function startNotify(ctx) {
   }
 
   const pushRequest = async (path, init) => {
-    const response = await fetch(PUSH_API + path, { credentials: 'same-origin', ...init })
+    const response = await fetch(PUSH_API + path, {
+      credentials: 'same-origin',
+      signal: lifetime.signal,
+      ...init,
+    })
     let body = null
     try {
       body = await response.json()
@@ -304,22 +491,39 @@ export function startNotify(ctx) {
     return body || {}
   }
 
+  /** Wait for the active Service Worker registration, bounded to avoid a stuck ready promise. */
+  const waitForWorkerReady = () =>
+    new Promise(resolve => {
+      let settled = false
+      let timer
+      const finish = value => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        resolve(value)
+      }
+      timer = setTimeout(() => finish(undefined), 8000)
+      Promise.resolve(navigator.serviceWorker.ready).then(finish, () => finish(undefined))
+    })
+
   const setupPush = async () => {
     if (disposed || pushActive || pushBusy) return
     if (!granted() || !pushSupported()) return
     pushBusy = true
     try {
       const registered = await navigator.serviceWorker.register(SERVICE_WORKER_PATH, { scope: '/' })
-      const activated = await Promise.race([
-        navigator.serviceWorker.ready.catch(() => undefined),
-        new Promise(resolve => setTimeout(() => resolve(undefined), 8000)),
-      ])
+      if (disposed) return
+      const activated = await waitForWorkerReady()
       if (disposed) return
       const registration = activated || registered
+      if (!registration || !registration.pushManager) throw new Error('推送服务未就绪')
       const info = await pushRequest('/key')
+      if (disposed) return
       if (!info.key) throw new Error('通知服务未返回推送公钥')
+      if (typeof info.key === 'string') pushServerKey = info.key
       const serverKey = decodeKey(info.key)
       let subscription = await registration.pushManager.getSubscription()
+      if (disposed) return
       const subscribedKey = subscription && subscription.options && subscription.options.applicationServerKey
       if (subscription && subscribedKey && !sameKey(subscribedKey, serverKey)) {
         // The Host regenerated its VAPID keys; the old subscription can no
@@ -336,6 +540,7 @@ export function startNotify(ctx) {
           userVisibleOnly: true,
           applicationServerKey: serverKey,
         })
+        if (disposed) return
       }
       const payload = typeof subscription.toJSON === 'function' ? subscription.toJSON() : subscription
       await pushRequest('/subscribe', {
@@ -343,6 +548,7 @@ export function startNotify(ctx) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ subscription: payload }),
       })
+      if (disposed) return
       if (payload && typeof payload.endpoint === 'string' && payload.endpoint.length > 0) {
         pushEndpoint = payload.endpoint
       }
@@ -350,9 +556,32 @@ export function startNotify(ctx) {
       announceEndpoint()
     } catch (error) {
       // Registration or permission may not be ready yet; the next gesture retries.
-      if (typeof console !== 'undefined') console.warn?.('[notify-plus] Web Push 订阅未完成：', error)
+      if (!disposed && typeof console !== 'undefined') console.warn?.('[notify-plus] Web Push 订阅未完成：', error)
     } finally {
       pushBusy = false
+    }
+  }
+
+  /** Refresh Host state when the browser notification permission changes outside a gesture. */
+  const onPermissionChange = () => {
+    if (disposed) return
+    announceEndpoint()
+    if (granted()) void setupPush()
+  }
+  const watchPermissions = async () => {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.permissions || typeof navigator.permissions.query !== 'function') return
+      const status = await navigator.permissions.query({ name: 'notifications' })
+      if (disposed || !status) return
+      permissionStatus = status
+      if (typeof status.addEventListener === 'function') {
+        permissionStatusHandler = onPermissionChange
+        status.addEventListener('change', permissionStatusHandler)
+      } else {
+        status.onchange = onPermissionChange
+      }
+    } catch {
+      // Permissions API unavailable: gestures and hello sync still refresh canNotify.
     }
   }
 
@@ -379,10 +608,13 @@ export function startNotify(ctx) {
     draining = true
     try {
       const cache = await caches.open(PENDING_CACHE)
+      if (disposed) return
       const key = `${globalThis.location.origin}${PENDING_KEY}`
       const response = await cache.match(key)
+      if (disposed) return
       if (!response) return
       const sessionId = (await response.text()).trim()
+      if (disposed) return
       if (sessionId && !openSession(sessionId)) return
       await cache.delete(key)
     } catch {
@@ -444,12 +676,23 @@ export function startNotify(ctx) {
   document.addEventListener('keydown', ask)
   connect()
   void setupPush()
+  void watchPermissions()
 
   return () => {
     disposed = true
+    lifetime.abort()
+    for (const cancel of [...renderCancels]) cancel()
     document.removeEventListener('pointerdown', ask)
     document.removeEventListener('click', ask)
     document.removeEventListener('keydown', ask)
+    if (permissionStatus) {
+      if (permissionStatusHandler && typeof permissionStatus.removeEventListener === 'function') {
+        permissionStatus.removeEventListener('change', permissionStatusHandler)
+      } else if (permissionStatus.onchange === onPermissionChange) {
+        permissionStatus.onchange = null
+      }
+      permissionStatus = undefined
+    }
     if (serviceWorker) {
       serviceWorker.removeEventListener?.('message', onSwMessage)
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
@@ -462,7 +705,10 @@ export function startNotify(ctx) {
       }
     }
     for (const timer of wakeTimers) clearTimeout(timer)
-    clearTimeout(retryTimer)
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer)
+      retryTimer = undefined
+    }
     try {
       socket?.close()
     } catch {

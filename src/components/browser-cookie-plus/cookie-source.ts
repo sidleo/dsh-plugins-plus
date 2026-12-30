@@ -158,10 +158,51 @@ interface SqliteModule {
   DatabaseSync: new (path: string) => SqliteDatabase
 }
 
-// In-process caches: keychain item existence (does not trigger prompts) and
-// keychain passwords (promises; a failure is cleared so the next read retries).
-const keychainExistsCache = new Map<string, boolean>()
-const keychainPasswordCache = new Map<string, Promise<string>>()
+// TTLs for the component-owned keychain caches. Keychain existence is probed
+// rarely; the derived AES key (never the plaintext password) is cached briefly
+// and cleared on failure/unload so a rotated Safe Storage secret is picked up.
+const KEYCHAIN_EXISTS_TTL_MS = 60_000
+const KEYCHAIN_KEY_TTL_MS = 5 * 60_000
+
+interface KeychainExistsEntry {
+  available: boolean
+  at: number
+}
+
+interface KeychainKeyEntry {
+  key: Promise<Buffer>
+  at: number
+}
+
+interface CookieSourceCache {
+  keychainExists: Map<string, KeychainExistsEntry>
+  keychainKeys: Map<string, KeychainKeyEntry>
+  sqliteModule: Promise<SqliteModule> | null
+}
+
+/** Component-owned cookie source runtime; dispose clears all process caches. */
+export interface CookieSourceRuntime {
+  listBrowserCatalog(opts?: { includeCounts?: boolean }): Promise<BrowserCatalogEntry[]>
+  readCookies(opts?: ReadCookiesOptions): Promise<ReadCookiesResult>
+  dispose(): void
+}
+
+export function createCookieSourceRuntime(): CookieSourceRuntime {
+  const cache: CookieSourceCache = {
+    keychainExists: new Map(),
+    keychainKeys: new Map(),
+    sqliteModule: null,
+  }
+  return {
+    listBrowserCatalog: opts => listBrowserCatalogWith(cache, opts),
+    readCookies: opts => readCookiesWith(cache, opts),
+    dispose() {
+      cache.keychainExists.clear()
+      cache.keychainKeys.clear()
+      cache.sqliteModule = null
+    },
+  }
+}
 
 function browserDataDirForPlatform(browser: BrowserMeta): string {
   if (PLATFORM === 'darwin') return browser.darwinDataDir
@@ -307,15 +348,19 @@ async function copyCookieDbToTemp(
   }
 }
 
-let sqliteModulePromise: Promise<SqliteModule> | null = null
-function loadSqlite(): Promise<SqliteModule> {
-  if (!sqliteModulePromise) {
+function loadSqlite(cache: CookieSourceCache): Promise<SqliteModule> {
+  if (!cache.sqliteModule) {
     // Keep the specifier in a variable: Node 22.19+ provides node:sqlite, while
     // older @types/node may not declare the module.
     const specifier = 'node:sqlite'
-    sqliteModulePromise = import(specifier) as Promise<SqliteModule>
+    const promise = import(specifier) as Promise<SqliteModule>
+    cache.sqliteModule = promise
+    // A failed import must not be cached forever; the next read retries.
+    promise.catch(() => {
+      if (cache.sqliteModule === promise) cache.sqliteModule = null
+    })
   }
-  return sqliteModulePromise
+  return cache.sqliteModule
 }
 
 /**
@@ -325,8 +370,9 @@ function loadSqlite(): Promise<SqliteModule> {
 async function withCookiesDbCopy<T>(
   dbPath: string,
   work: (db: SqliteDatabase) => T | Promise<T>,
+  cache: CookieSourceCache,
 ): Promise<T> {
-  const { DatabaseSync } = await loadSqlite()
+  const { DatabaseSync } = await loadSqlite(cache)
   let lastError: unknown = null
   for (const includeWal of [true, false]) {
     let tmpDir: string | null = null
@@ -389,17 +435,17 @@ function buildCookieSelectSql(db: SqliteDatabase): string {
   return `SELECT ${selects.join(', ')} FROM cookies`
 }
 
-async function readCookieRows(dbPath: string): Promise<any[]> {
-  return withCookiesDbCopy(dbPath, db => db.prepare(buildCookieSelectSql(db)).all())
+async function readCookieRows(dbPath: string, cache: CookieSourceCache): Promise<any[]> {
+  return withCookiesDbCopy(dbPath, db => db.prepare(buildCookieSelectSql(db)).all(), cache)
 }
 
 /** Cookie count for one profile; tolerate a busy/broken DB by returning 0. */
-async function countCookiesSafe(dbPath: string): Promise<number> {
+async function countCookiesSafe(dbPath: string, cache: CookieSourceCache): Promise<number> {
   try {
     return await withCookiesDbCopy(dbPath, db => {
       const row = db.prepare('SELECT count(*) AS count FROM cookies').get()
       return toInteger(row && row.count, 0)
-    })
+    }, cache)
   } catch {
     return 0
   }
@@ -410,9 +456,11 @@ async function countCookiesSafe(dbPath: string): Promise<number> {
  * triggers a keychain permission prompt. The actual password read is in
  * {@link readKeychainPassword}.
  */
-async function isKeychainItemAvailable(service: string): Promise<boolean> {
+async function isKeychainItemAvailable(service: string, cache: CookieSourceCache): Promise<boolean> {
   if (!IS_DARWIN || !service) return false
-  if (keychainExistsCache.has(service)) return keychainExistsCache.get(service) as boolean
+  const now = Date.now()
+  const cached = cache.keychainExists.get(service)
+  if (cached && now - cached.at < KEYCHAIN_EXISTS_TTL_MS) return cached.available
   let available = false
   try {
     await execFileAsync('/usr/bin/security', ['find-generic-password', '-s', service], {
@@ -423,18 +471,19 @@ async function isKeychainItemAvailable(service: string): Promise<boolean> {
   } catch {
     available = false
   }
-  keychainExistsCache.set(service, available)
+  cache.keychainExists.set(service, { available, at: Date.now() })
   return available
 }
 
 /**
- * Read the Safe Storage password from the macOS keychain (in-process cache).
- * This is a plaintext secret kept in memory only to derive the AES key; it is
- * never transmitted or logged.
+ * Read and derive the macOS Safe Storage AES key from the keychain. Only the
+ * derived key is cached (component-owned, TTL-bounded); the plaintext password
+ * never outlives the derivation step and is never logged or transmitted.
  */
-function readKeychainPassword(service: string): Promise<string> {
-  const cached = keychainPasswordCache.get(service)
-  if (cached) return cached
+function readKeychainKey(service: string, cache: CookieSourceCache): Promise<Buffer> {
+  const cached = cache.keychainKeys.get(service)
+  if (cached && Date.now() - cached.at < KEYCHAIN_KEY_TTL_MS) return cached.key
+  cache.keychainKeys.delete(service)
   if (!IS_DARWIN) {
     return Promise.reject(new Error(SUPPORTED_PLATFORM_NOTE))
   }
@@ -446,10 +495,10 @@ function readKeychainPassword(service: string): Promise<string> {
     .then(({ stdout }) => {
       const password = asString(stdout).trim()
       if (!password) throw new Error(`钥匙串条目 “${service}” 的密码为空`)
-      return password
+      return deriveKey(password)
     })
     .catch((error: unknown) => {
-      keychainPasswordCache.delete(service)
+      if (cache.keychainKeys.get(service)?.key === promise) cache.keychainKeys.delete(service)
       const details = error as { code?: string; stderr?: unknown; message?: string }
       const detail =
         details && details.code === 'ETIMEDOUT'
@@ -457,7 +506,7 @@ function readKeychainPassword(service: string): Promise<string> {
           : asString(details?.stderr || details?.message || '未知错误').trim()
       throw new Error(`无法从 macOS 钥匙串读取 “${service}” 的密码：${detail}`)
     })
-  keychainPasswordCache.set(service, promise)
+  cache.keychainKeys.set(service, { key: promise, at: Date.now() })
   return promise
 }
 
@@ -557,7 +606,8 @@ async function resolveBrowser(requestedId: string | undefined, dataDirOverride?:
  * Browser/profile directory discovery.
  * @param opts - includeCounts=false skips cookie counting (default true)
  */
-export async function listBrowserCatalog(
+async function listBrowserCatalogWith(
+  cache: CookieSourceCache,
   opts: { includeCounts?: boolean } = {},
 ): Promise<BrowserCatalogEntry[]> {
   const includeCounts = !opts || opts.includeCounts !== false
@@ -571,7 +621,7 @@ export async function listBrowserCatalog(
         let cookieCount = 0
         if (includeCounts) {
           const dbPath = await findCookieDbFile(path.join(dataDir, profile.id))
-          if (dbPath) cookieCount = await countCookiesSafe(dbPath)
+          if (dbPath) cookieCount = await countCookiesSafe(dbPath, cache)
         }
         return { id: profile.id, name: profile.name, cookieCount }
       }),
@@ -582,11 +632,18 @@ export async function listBrowserCatalog(
       installed,
       dataDir,
       keychainService: browser.keychainService,
-      keychainAvailable: await isKeychainItemAvailable(browser.keychainService),
+      keychainAvailable: await isKeychainItemAvailable(browser.keychainService, cache),
       profiles: withCounts,
     })
   }
   return catalog
+}
+
+/** Stateless convenience wrapper; the component uses an owned runtime instead. */
+export async function listBrowserCatalog(
+  opts: { includeCounts?: boolean } = {},
+): Promise<BrowserCatalogEntry[]> {
+  return createCookieSourceRuntime().listBrowserCatalog(opts)
 }
 
 export interface ReadCookiesOptions {
@@ -603,7 +660,10 @@ export interface ReadCookiesOptions {
 /**
  * Read and decrypt one browser profile's cookies (macOS).
  */
-export async function readCookies(opts: ReadCookiesOptions = {}): Promise<ReadCookiesResult> {
+async function readCookiesWith(
+  cache: CookieSourceCache,
+  opts: ReadCookiesOptions = {},
+): Promise<ReadCookiesResult> {
   const startedAt = Date.now()
   if (!IS_DARWIN) throw new Error(`${SUPPORTED_PLATFORM_NOTE}（当前平台：${PLATFORM}）`)
 
@@ -627,19 +687,19 @@ export async function readCookies(opts: ReadCookiesOptions = {}): Promise<ReadCo
     )
   }
 
-  const password =
+  const key =
     typeof opts.password === 'string' && opts.password
-      ? opts.password
-      : await readKeychainPassword(browser.keychainService)
-  const key = deriveKey(password)
+      ? deriveKey(opts.password)
+      : await readKeychainKey(browser.keychainService, cache)
 
   const infoCache = await readProfileInfoCache(dataDir)
   const profileName = infoCache.get(profileId) || profileId
 
-  const rows = await readCookieRows(dbPath)
+  const rows = await readCookieRows(dbPath, cache)
   const cookies: CookieRecord[] = []
   const skippedCounters = new Map<string, number>()
   const nowUnix = Math.floor(Date.now() / 1000)
+  let badHostHash = false
 
   for (const row of rows) {
     const hostKey = asString(row.host_key)
@@ -658,6 +718,7 @@ export async function readCookies(opts: ReadCookiesOptions = {}): Promise<ReadCo
     if (encryptedBuffer && encryptedBuffer.length > 0) {
       const decrypted = decryptCookieValue(encryptedBuffer, hostKey, key)
       if (!decrypted.ok) {
+        if (decrypted.reason === 'bad-host-hash') badHostHash = true
         bumpCounter(skippedCounters, decrypted.reason)
         continue
       }
@@ -705,6 +766,12 @@ export async function readCookies(opts: ReadCookiesOptions = {}): Promise<ReadCo
     })
   }
 
+  // A stale cached Safe Storage key fails every cookie with bad-host-hash;
+  // drop it so the next refresh re-reads the keychain instead of staying broken.
+  if (badHostHash && !(typeof opts.password === 'string' && opts.password)) {
+    cache.keychainKeys.delete(browser.keychainService)
+  }
+
   return {
     browser: browser.id,
     profile: profileId,
@@ -713,6 +780,11 @@ export async function readCookies(opts: ReadCookiesOptions = {}): Promise<ReadCo
     skipped: [...skippedCounters.entries()].map(([reason, count]) => ({ reason, count })),
     durationMs: Date.now() - startedAt,
   }
+}
+
+/** Stateless convenience wrapper; the component uses an owned runtime instead. */
+export async function readCookies(opts: ReadCookiesOptions = {}): Promise<ReadCookiesResult> {
+  return createCookieSourceRuntime().readCookies(opts)
 }
 
 function normalizeAllowDomains(domains: unknown): string[] {

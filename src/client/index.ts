@@ -48,7 +48,7 @@ const SETTLE_READ_MS = 500
 const SETTLE_READ_LATE_MS = 1600
 
 const h = React.createElement
-const { useState, useEffect, useMemo, useCallback } = React
+const { useState, useEffect, useMemo, useCallback, useRef } = React
 
 /** Component ids in display order, with the row ids the page links to. */
 const COMPONENTS = [
@@ -178,6 +178,41 @@ function clone(value) {
 }
 
 /**
+ * Merge a new accepted configuration into the local draft without overwriting
+ * sections the user has edited since the last save. Sections that happen to
+ * match the accepted value drop their dirty marker.
+ */
+function mergeDraft(baseValue, current, dirtyKeys) {
+  const next = clone(baseValue)
+  if (!next || !current) return next
+  for (const key of [...dirtyKeys]) {
+    if (key === 'global') {
+      const local = { presetsMode: current.presetsMode, presets: current.presets }
+      const accepted = { presetsMode: next.presetsMode, presets: next.presets }
+      if (JSON.stringify(local) === JSON.stringify(accepted)) {
+        dirtyKeys.delete(key)
+        continue
+      }
+      next.presetsMode = current.presetsMode
+      next.presets = current.presets
+      continue
+    }
+    const currentComponent = current.components ? current.components[key] : undefined
+    if (currentComponent === undefined) {
+      dirtyKeys.delete(key)
+      continue
+    }
+    const acceptedComponent = next.components ? next.components[key] : undefined
+    if (JSON.stringify(currentComponent) === JSON.stringify(acceptedComponent)) {
+      dirtyKeys.delete(key)
+      continue
+    }
+    next.components = { ...(next.components || {}), [key]: currentComponent }
+  }
+  return next
+}
+
+/**
  * Fetch one read-only answer from the host as plain text (the log route).
  * @param path - route under the bundle's API prefix.
  * @returns the body.
@@ -190,8 +225,11 @@ async function apiText(path) {
 }
 
 /** Fetch one read-only answer from the host. */
-async function api(path) {
-  const res = await fetch(API + path, { headers: { 'content-type': 'application/json' } })
+async function api(path, init) {
+  const res = await fetch(API + path, {
+    ...(init || {}),
+    headers: { 'content-type': 'application/json', ...((init && init.headers) || {}) },
+  })
   let body = null
   try {
     body = await res.json()
@@ -204,13 +242,46 @@ async function api(path) {
   return body
 }
 
+/** Read an optional Cordis service without treating absence as an error. */
+function getOptionalService(ctx, name) {
+  try {
+    return ctx.get(name)
+  } catch {
+    return undefined
+  }
+}
+
+/** Subscribe to an optional service appearing, disappearing, or being replaced. */
+function useService(ctx, name) {
+  const [service, setService] = useState(() => getOptionalService(ctx, name))
+  useEffect(() => {
+    const read = () => {
+      const next = getOptionalService(ctx, name)
+      setService(current => (current === next ? current : next))
+    }
+    read()
+    if (typeof ctx.on !== 'function') return undefined
+    let off
+    try {
+      off = ctx.on('internal/service', changed => { if (changed === name) read() })
+    } catch {
+      return undefined
+    }
+    return typeof off === 'function' ? () => { off() } : undefined
+  }, [ctx, name])
+  return service
+}
+
 /** Subscribe to the core row's configuration form. */
 function useConfigForm(ctx) {
-  const forms = ctx.get('configForms')
+  const forms = useService(ctx, 'configForms')
   const form = useMemo(() => (forms ? forms.get(CORE_ROW_ID) : undefined), [forms])
   const [snapshot, setSnapshot] = useState(() => (form ? form.getSnapshot() : undefined))
   useEffect(() => {
-    if (!form) return undefined
+    if (!form) {
+      setSnapshot(undefined)
+      return undefined
+    }
     setSnapshot(form.getSnapshot())
     return form.subscribe(() => setSnapshot(form.getSnapshot()))
   }, [form])
@@ -220,14 +291,18 @@ function useConfigForm(ctx) {
 /** Read the bundle's status document, with a manual reload. */
 function useStatus(ctx) {
   const [state, setState] = useState({ loading: true, data: null, error: null })
+  const requestSeq = useRef(0)
   // `silent` is the background refresh: it must not flash the loading hint, and
   // a failed read keeps the document already on screen instead of blanking it.
   const load = useCallback(async silent => {
+    const seq = ++requestSeq.current
     if (silent !== true) setState(previous => ({ ...previous, loading: true }))
     try {
       const data = await api('/status')
+      if (seq !== requestSeq.current) return
       setState({ loading: false, data, error: null })
     } catch (error) {
+      if (seq !== requestSeq.current) return
       const message = String((error && error.message) || error)
       setState(previous =>
         silent === true
@@ -237,6 +312,10 @@ function useStatus(ctx) {
   }, [])
   useEffect(() => {
     void load(false)
+    return () => {
+      // Ignore any response that lands after this page unmounts.
+      requestSeq.current += 1
+    }
   }, [load])
   // Host-side enablement moves on its own: the Plugins page switches a row, a
   // bundle goes off, an install lands. The Host forwards every such change as
@@ -354,6 +433,7 @@ function StringList(props) {
           type: 'button',
           className: 'dppMini',
           title: '删除',
+          'aria-label': '删除',
           disabled: props.disabled,
           onClick: () => props.onRemove(index),
         }, '✕'),
@@ -560,13 +640,14 @@ function ComponentParams(props) {
                 set({ parentDirs: next })
               },
             }),
-            h('button', { type: 'button', className: 'dppMini', disabled: disabled || index === 0, title: '上移', onClick: () => move(index, -1) }, '↑'),
-            h('button', { type: 'button', className: 'dppMini', disabled: disabled || index === dirs.length - 1, title: '下移', onClick: () => move(index, 1) }, '↓'),
+            h('button', { type: 'button', className: 'dppMini', disabled: disabled || index === 0, title: '上移', 'aria-label': '上移', onClick: () => move(index, -1) }, '↑'),
+            h('button', { type: 'button', className: 'dppMini', disabled: disabled || index === dirs.length - 1, title: '下移', 'aria-label': '下移', onClick: () => move(index, 1) }, '↓'),
             h('button', {
               type: 'button',
               className: 'dppMini',
               disabled,
               title: '删除',
+              'aria-label': '删除',
               onClick: () => set({ parentDirs: dirs.filter((_, position) => position !== index) }),
             }, '✕'),
           ),
@@ -675,12 +756,13 @@ function ComponentParams(props) {
 
 /** One component card: enablement, preset source, parameters, takeover status. */
 function ComponentCard(props) {
-  const { component, status, draft, setDraft, disabled, open, onToggleOpen, onSave, onReset } = props
+  const { component, status, draft, setDraft, disabled, open, onToggleOpen, onSave, onReset, markDirty } = props
   const value = (draft && draft.components && draft.components[component.id]) || {}
   const componentStatus = (status && status.components ? status.components : []).find(item => item.id === component.id)
   const presets = (status && status.presets) || []
 
   const setValue = patch => {
+    if (typeof markDirty === 'function') markDirty()
     setDraft(current => ({
       ...current,
       components: { ...(current.components || {}), [component.id]: { ...((current.components || {})[component.id] || {}), ...patch } },
@@ -816,6 +898,14 @@ function DshPlusPage(props) {
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
   const [log, setLog] = useState(null)
+  // Sections with unsaved edits since the accepted configuration moved.
+  const dirtyRef = useRef(new Set())
+  const logSeqRef = useRef(0)
+  const closeButtonRef = useRef(null)
+  const overlayRef = useRef(null)
+  const markDirty = useCallback(section => {
+    dirtyRef.current.add(section)
+  }, [])
 
   const revision = snapshot ? snapshot.revision : undefined
   const ready = snapshot ? snapshot.status === 'ready' : false
@@ -824,11 +914,12 @@ function DshPlusPage(props) {
   // Re-seed the draft whenever the accepted document moves (our own save, a
   // write from another surface, or a first read that arrived after mount).
   useEffect(() => {
-    setDraft(snapshot && snapshot.value ? clone(snapshot.value) : null)
+    const nextValue = snapshot && snapshot.value ? snapshot.value : null
+    setDraft(current => (nextValue ? mergeDraft(nextValue, current, dirtyRef.current) : null))
   }, [revision, snapshot && snapshot.status])
 
   const apply = useCallback(
-    async operations => {
+    async (operations, section) => {
       if (!form) {
         setError('配置命名空间不可用：核心行未启用，或该部署不提供设置服务。')
         return false
@@ -841,6 +932,12 @@ function DshPlusPage(props) {
         if (!accepted) {
           setError('保存被拒绝：配置已被别处改动，已重新读取，请重试。')
         } else {
+          // Only the saved section becomes clean; other cards keep their edits.
+          if (typeof section === 'string') dirtyRef.current.delete(section)
+          const latest = form.getSnapshot()
+          if (latest && latest.value) {
+            setDraft(current => mergeDraft(latest.value, current, dirtyRef.current))
+          }
           setMessage('已保存')
         }
         return accepted
@@ -858,7 +955,7 @@ function DshPlusPage(props) {
     apply([
       { op: 'set', path: ['presetsMode'], value: draft.presetsMode || 'list' },
       { op: 'set', path: ['presets'], value: draft.presets || [] },
-    ])
+    ], 'global')
 
   const saveComponent = componentId => {
     const value = (draft.components || {})[componentId]
@@ -875,17 +972,17 @@ function DshPlusPage(props) {
       patch.parentDirs = patch.parentDirs.filter(dir => dir && typeof dir.name === 'string' && dir.name.trim().length > 0)
       if (patch.parentDirs.length === 0) delete patch.parentDirs
     }
-    return apply([{ op: 'set', path: ['components', componentId], value: patch }])
+    return apply([{ op: 'set', path: ['components', componentId], value: patch }], componentId)
   }
 
-  const resetComponent = componentId => apply([{ op: 'unset', path: ['components', componentId] }])
+  const resetComponent = componentId => apply([{ op: 'unset', path: ['components', componentId] }], componentId)
 
   const reconcileNow = async () => {
     setBusy(true)
     setError(null)
     setMessage(null)
     try {
-      const result = await api('/reconcile')
+      const result = await api('/reconcile', { method: 'POST' })
       const written = result.report ? result.report.written : 0
       setMessage(written > 0 ? `已应用：写入 ${written} 个预设` : '已应用：无需改动')
       status.reload()
@@ -897,10 +994,14 @@ function DshPlusPage(props) {
   }
 
   const openLog = async () => {
+    const seq = ++logSeqRef.current
     setLog({ status: 'loading' })
     try {
-      setLog({ status: 'ready', text: await apiText('/log') })
+      const text = await apiText('/log')
+      if (seq !== logSeqRef.current) return
+      setLog({ status: 'ready', text })
     } catch (failure) {
+      if (seq !== logSeqRef.current) return
       const reason = String((failure && failure.message) || failure)
       setLog({
         status: 'error',
@@ -912,9 +1013,53 @@ function DshPlusPage(props) {
     }
   }
 
+  const closeLog = () => {
+    logSeqRef.current += 1
+    setLog(null)
+  }
+
   const toggleOpen = id => {
     setOpenIds(current => (current.includes(id) ? current.filter(item => item !== id) : [...current, id]))
   }
+
+  // Modal log overlay: Esc, focus handoff/trap, and focus restoration.
+  const logOpen = log !== null
+  useEffect(() => {
+    if (!logOpen || typeof document === 'undefined') return undefined
+    const previous = document.activeElement
+    const timer = setTimeout(() => { closeButtonRef.current?.focus?.() }, 0)
+    const onKeyDown = event => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeLog()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const panel = overlayRef.current
+      if (!panel || typeof panel.querySelectorAll !== 'function') return
+      const focusable = [...panel.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
+        .filter(element => !element.disabled)
+      if (focusable.length === 0) return
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('keydown', onKeyDown)
+      if (previous && typeof previous.focus === 'function') {
+        try { previous.focus() } catch {}
+      }
+    }
+  }, [logOpen])
 
   const disabled = !ready || !writable || busy
   const presets = (status.data && status.data.presets) || []
@@ -995,14 +1140,14 @@ function DshPlusPage(props) {
             h(ModePicker, {
               value: draft.presetsMode || 'list',
               disabled,
-              onChange: next => setDraft(current => ({ ...current, presetsMode: next })),
+              onChange: next => { markDirty('global'); setDraft(current => ({ ...current, presetsMode: next })) },
             }),
             (draft.presetsMode || 'list') === 'list'
               ? h(PresetPicker, {
                   presets,
                   selected: draft.presets || [],
                   disabled,
-                  onChange: next => setDraft(current => ({ ...current, presets: next })),
+                  onChange: next => { markDirty('global'); setDraft(current => ({ ...current, presets: next })) },
                 })
               : null,
             h('div', { className: 'dppHint' },
@@ -1024,6 +1169,7 @@ function DshPlusPage(props) {
             draft,
             setDraft,
             disabled,
+            markDirty: () => markDirty(component.id),
             open: openIds.includes(component.id) || openIds.includes(component.rowId),
             onToggleOpen: () => toggleOpen(component.id),
             onSave: () => saveComponent(component.id),
@@ -1056,17 +1202,17 @@ function DshPlusPage(props) {
             'aria-modal': 'true',
             'aria-label': '运行日志',
             onClick: event => {
-              if (event.target === event.currentTarget) setLog(null)
+              if (event.target === event.currentTarget) closeLog()
             },
           },
           h(
             'div',
-            { className: 'dppOverlayPanel' },
+            { className: 'dppOverlayPanel', ref: overlayRef, tabIndex: -1 },
             h(
               'div',
               { className: 'dppOverlayHead' },
               h('span', { className: 'dppSectionTitle', style: { margin: 0 } }, '运行日志'),
-              h('button', { type: 'button', className: 'dppBtn', onClick: () => setLog(null) }, '关闭'),
+              h('button', { type: 'button', className: 'dppBtn', ref: closeButtonRef, onClick: closeLog }, '关闭'),
             ),
             log.status === 'loading' ? h('div', { className: 'dppHint' }, '正在读取…') : null,
             log.status === 'error' ? h('div', { className: 'dppWarn' }, log.error) : null,
@@ -1114,6 +1260,7 @@ function watchMountedFeatures(ctx) {
   let disposed = false
   let retries = 0
   let statusRetries = 0
+  let syncSeq = 0
 
   const stop = id => {
     const dispose = active.get(id)
@@ -1142,19 +1289,22 @@ function watchMountedFeatures(ctx) {
 
   const sync = async () => {
     if (disposed) return
+    const seq = ++syncSeq
     let body
     try {
       const res = await fetch(API + '/status', { headers: { accept: 'application/json' } })
+      if (disposed || seq !== syncSeq) return
       if (!res.ok) {
         retryStatus()
         return
       }
       body = await res.json()
     } catch {
+      if (disposed || seq !== syncSeq) return
       retryStatus()
       return
     }
-    if (disposed) return
+    if (disposed || seq !== syncSeq) return
     if (!body || !Array.isArray(body.components)) {
       retryStatus()
       return
@@ -1212,6 +1362,57 @@ function watchMountedFeatures(ctx) {
 }
 
 /**
+ * Register (and keep following) this page's locale dictionaries. The locale
+ * service may arrive after this plugin applies or be replaced on reload, so a
+ * registration failure must neither crash the page nor leak the namespace.
+ * @param ctx - the client plugin context.
+ */
+function registerPluginLocale(ctx) {
+  const dictionaries = {
+    en: { nav: 'DSH Plus', bundle: 'DSH Plus' },
+    zh: { nav: 'DSH Plus', bundle: 'DSH Plus' },
+  }
+  let active
+  let dispose
+  let disposed = false
+  const sync = () => {
+    if (disposed) return
+    const locale = getOptionalService(ctx, 'locale')
+    if (locale === active) return
+    try {
+      dispose?.()
+    } catch {}
+    dispose = undefined
+    active = undefined
+    if (!locale || typeof locale.register !== 'function') return
+    try {
+      const result = locale.register(NS, dictionaries)
+      active = locale
+      if (typeof result === 'function') dispose = result
+    } catch {
+      // A duplicate registration only means another copy of this page is mounted.
+      active = locale
+    }
+  }
+  sync()
+  if (typeof ctx.on === 'function') {
+    try {
+      ctx.on('internal/service', name => { if (name === 'locale') sync() })
+    } catch {}
+  }
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      disposed = true
+      try {
+        dispose?.()
+      } catch {}
+      dispose = undefined
+      active = undefined
+    })
+  }
+}
+
+/**
  * Register the page in every surface this DSH version offers.
  * @param ctx - the client plugin context.
  */
@@ -1224,17 +1425,7 @@ export function apply(ctx) {
     return
   }
 
-  const locale = ctx.get('locale')
-  if (locale && typeof locale.register === 'function') {
-    try {
-      locale.register(NS, {
-        en: { nav: 'DSH Plus', bundle: 'DSH Plus' },
-        zh: { nav: 'DSH Plus', bundle: 'DSH Plus' },
-      })
-    } catch {
-      // A duplicate registration only means another copy of this page is mounted.
-    }
-  }
+  registerPluginLocale(ctx)
 
   // Settings → a first-class section of its own.
   slots.inject('settings.section', () =>
